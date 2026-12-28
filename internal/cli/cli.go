@@ -1,0 +1,151 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+package cli
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/spf13/cobra"
+)
+
+type fileOption struct {
+	flag, short, filename, description string
+	requiredWithoutDir                 bool
+}
+
+type request struct {
+	inputDir, out  string
+	workers        int
+	quiet, verbose bool
+	overrides      map[string]string
+}
+
+func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	return run(ctx, args, stdout, stderr, &http.Client{Timeout: 2 * time.Minute})
+}
+
+func run(ctx context.Context, args []string, stdout, stderr io.Writer, client *http.Client) int {
+	cmd := command(client)
+	cmd.SetArgs(args)
+	cmd.SetOut(stdout)
+	cmd.SetErr(stderr)
+	if err := cmd.ExecuteContext(ctx); err != nil {
+		fmt.Fprintln(stderr, "synsp:", err)
+		if errors.Is(err, context.Canceled) {
+			return 130
+		}
+		return 1
+	}
+	return 0
+}
+
+func command(client *http.Client) *cobra.Command {
+	root := &cobra.Command{
+		Use:           "synsp",
+		Short:         "Synthesize stellar spectra with GoFANT",
+		SilenceErrors: true,
+		SilenceUsage:  true,
+	}
+	var req request
+	files := []fileOption{
+		{"grid", "g", "grid.moo", "MARCS atmosphere grid", true},
+		{"main", "m", "main.dat", "PFANT run settings", true},
+		{"ionization", "I", "absoru2.dat", "Ionization table", true},
+		{"hydrogen-lines", "H", "hmap.dat", "Hydrogen line catalog", true},
+		{"atomic-lines", "A", "atoms.dat", "Atomic line catalog", true},
+		{"atomic-partitions", "p", "partit.dat", "Atomic partition tables", true},
+		{"abundances", "a", "abonds.dat", "Elemental abundances", true},
+		{"dissociation", "d", "dissoc.dat", "Dissociation table", false},
+		{"molecules", "M", "molecules.dat", "Molecular catalog", false},
+		{"molecule-list", "l", "mollist.dat", "Molecular catalog list", false},
+	}
+	synth := &cobra.Command{
+		Use:   "synth",
+		Short: "Synthesize one spectrum from caller-selected PFANT inputs",
+		Long: `Synthesize one stellar spectrum using the settings in main.dat.
+
+Use --input-dir for standard PFANT filenames, or supply every required file
+explicitly. File flags override the directory defaults and accept local paths
+or HTTP(S) URLs. Remote grids require byte ranges and a strong ETag.
+
+Supply --molecules for a single catalog or --molecule-list for a list.
+List entries resolve relative to --input-dir when supplied, or relative to
+the list itself. The dissociation table is optional.
+
+The output directory contains spectrum.csv and run.json. The CSV uses wavelength
+in angstroms and an absolute spectrum and continuum in unscaled cgs per hertz.
+Normalized flux is dimensionless. A positive FWHM in main.dat enables Gaussian
+broadening in angstroms, and the CSV uses the processed spectrum when enabled.
+The metadata records whether the absolute columns are disk-integrated flux
+or specific intensity at a disk position.`,
+		Example: `  synsp synth --input-dir ./pfant-run --out ./run
+  synsp synth -i ./pfant-run -g https://example.org/grid.moo -a ./custom-abonds.dat -o ./custom-run`,
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			req.overrides = make(map[string]string)
+			for _, file := range files {
+				if !cmd.Flags().Changed(file.flag) {
+					continue
+				}
+				value, err := cmd.Flags().GetString(file.flag)
+				if err != nil {
+					return err
+				}
+				if value == "" {
+					return fmt.Errorf("--%s requires a path or HTTP(S) URL", file.flag)
+				}
+				req.overrides[file.filename] = value
+			}
+			if err := req.validate(files); err != nil {
+				return err
+			}
+			report := runReport{stderr: cmd.ErrOrStderr(), quiet: req.quiet, verbose: req.verbose}
+			return synthesize(cmd.Context(), req, report, client)
+		},
+	}
+	flags := synth.Flags()
+	flags.StringVarP(&req.inputDir, "input-dir", "i", "", "Directory supplying default PFANT inputs")
+	for _, file := range files {
+		flags.StringP(file.flag, file.short, "", fmt.Sprintf("%s path or HTTP(S) URL (overrides %s)", file.description, file.filename))
+	}
+	flags.StringVarP(&req.out, "out", "o", "", "New directory for spectrum.csv and run.json (must not exist)")
+	flags.IntVarP(&req.workers, "workers", "j", 1, "Maximum number of GoFANT workers")
+	flags.BoolVarP(&req.quiet, "quiet", "q", false, "Show only warnings and errors")
+	flags.BoolVarP(&req.verbose, "verbose", "v", false, "Show input activity, timings, and synthesis interval counts")
+	synth.MarkFlagsMutuallyExclusive("quiet", "verbose")
+	root.AddCommand(synth)
+	return root
+}
+
+func (r request) validate(files []fileOption) error {
+	switch {
+	case r.overrides["molecules.dat"] != "" && r.overrides["mollist.dat"] != "":
+		return errors.New("choose either --molecules or --molecule-list")
+	case r.out == "":
+		return errors.New("--out is required")
+	case r.workers < 1:
+		return errors.New("--workers must be at least 1")
+	}
+	if r.inputDir != "" {
+		return nil
+	}
+	var missing []string
+	for _, file := range files {
+		if file.requiredWithoutDir && r.overrides[file.filename] == "" {
+			missing = append(missing, "--"+file.flag)
+		}
+	}
+	if r.overrides["molecules.dat"] == "" && r.overrides["mollist.dat"] == "" {
+		missing = append(missing, "--molecules or --molecule-list")
+	}
+	if len(missing) != 0 {
+		return fmt.Errorf("supply --input-dir or provide the missing flags: %s", strings.Join(missing, ", "))
+	}
+	return nil
+}
