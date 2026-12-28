@@ -33,15 +33,18 @@ func openInputs(ctx context.Context, client *http.Client, req request, report ru
 		}
 	}
 	var source runSource
-	var gridRecord inputRecord
 	gridOverride := req.overrides["grid.moo"]
+	files := make(map[string]inputRecord)
 	gridStarted := time.Now()
 	if isHTTP(gridOverride) {
-		report.detailf("Reading remote atmosphere grid headers (grid.moo)")
-		source.grid, gridRecord, err = openHTTPGrid(ctx, client, gridOverride)
+		report.detailf("Preparing remote atmosphere grid (grid.moo)")
+		source.grid, err = openHTTPGrid(ctx, client, gridOverride, gridIndexSource{location: req.gridIndex}, files)
 	} else {
 		report.detailf("Reading local atmosphere grid (grid.moo)")
+		var gridRecord inputRecord
 		source, gridRecord, err = openLocalGrid(ctx, root, gridOverride)
+		gridRecord.Override = gridOverride != ""
+		files["grid.moo"] = gridRecord
 	}
 	if err != nil {
 		if root != nil {
@@ -59,8 +62,6 @@ func openInputs(ctx context.Context, client *http.Client, req request, report ru
 		}
 	}
 	report.detailf("Prepared grid.moo in %s", time.Since(gridStarted).Round(time.Millisecond))
-	gridRecord.Override = gridOverride != ""
-	files := map[string]inputRecord{"grid.moo": gridRecord}
 	source.record = sourceRecord{InputDir: inputDir, Files: files}
 	var list *moleculeListReader
 	source.open = func(name string) (io.ReadCloser, error) {

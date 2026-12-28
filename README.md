@@ -56,6 +56,14 @@ base=https://example.org/pfant
 
 HTTP grid servers must support byte-range requests and supply a strong ETag. For other servers, download the grid and use its local path.
 
+Use `--grid-index` with a remote grid and a trusted companion header index. The index can be a local path or an HTTP(S) URL. SynSP checks the index against the grid’s observed size and strong ETag and fails if it cannot use the supplied index. Without the flag, SynSP reads the headers from the grid itself.
+
+```sh
+grid=https://data.mssr87.org/gofant/marcs/grid/barbuy-pfant/v1.0.0
+./synsp synth -i ./pfant-run -o ./indexed-run \
+  --grid "$grid/grid.moo" --grid-index "$grid/grid.moo.index"
+```
+
 Each run uses the scientific settings read from the selected `main.dat`. A positive Gaussian full width at half maximum in angstroms enables broadening. The worker limit defaults to one. Ctrl+C cancels the run.
 
 By default, SynSP reports when it starts loading inputs and when synthesis begins. The final line gives the sample count, output directory, and elapsed time.
@@ -71,6 +79,8 @@ Choose a new output directory under an existing parent. SynSP publishes the bund
 
 - `spectrum.csv` contains wavelength in angstroms, the emergent spectrum, the continuum, and dimensionless normalized flux. The absolute columns use unscaled cgs values per hertz. The CSV contains the broadened spectrum when enabled, or the raw spectrum otherwise.
 - `run.json` records the run settings, sampling and units, flux geometry, selected MARCS models, software versions, and input provenance. Local files and downloaded artifacts have SHA-256 digests for the bytes read. HTTP grids are identified by their URL, pinned ETag, and size. The record also identifies files selected through explicit overrides.
+
+With `--grid-index`, `inputs.files["grid.moo.index"]` records the index’s path or URL, byte size, and computed `sha256` digest. The grid’s URL, ETag, and observed byte size are recorded under `grid.moo`.
 
 The tests exercise synthesis with small, synthetic PFANT inputs and in-process HTTP responses. For a live smoke check, supply a downloaded PFANT setup such as Arcturus, with a local or remotely hosted MARCS grid.
 

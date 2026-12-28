@@ -21,6 +21,7 @@ type fileOption struct {
 
 type request struct {
 	inputDir, out  string
+	gridIndex      string
 	workers        int
 	quiet, verbose bool
 	overrides      map[string]string
@@ -73,6 +74,7 @@ func command(client *http.Client) *cobra.Command {
 Use --input-dir for standard PFANT filenames, or supply every required file
 explicitly. File flags override the directory defaults and accept local paths
 or HTTP(S) URLs. Remote grids require byte ranges and a strong ETag.
+Use --grid-index with a remote grid URL to load a trusted companion index.
 
 Supply --molecules for a single catalog or --molecule-list for a list.
 List entries resolve relative to --input-dir when supplied, or relative to
@@ -88,6 +90,9 @@ or specific intensity at a disk position.`,
   synsp synth -i ./pfant-run -g https://example.org/grid.moo -a ./custom-abonds.dat -o ./custom-run`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if cmd.Flags().Changed("grid-index") && req.gridIndex == "" {
+				return errors.New("--grid-index requires a path or HTTP(S) URL")
+			}
 			req.overrides = make(map[string]string)
 			for _, file := range files {
 				if !cmd.Flags().Changed(file.flag) {
@@ -115,6 +120,7 @@ or specific intensity at a disk position.`,
 		flags.StringP(file.flag, file.short, "", fmt.Sprintf("%s path or HTTP(S) URL (overrides %s)", file.description, file.filename))
 	}
 	flags.StringVarP(&req.out, "out", "o", "", "New directory for spectrum.csv and run.json (must not exist)")
+	flags.StringVar(&req.gridIndex, "grid-index", "", "Trusted header index path or HTTP(S) URL for a direct HTTP(S) grid")
 	flags.IntVarP(&req.workers, "workers", "j", 1, "Maximum number of GoFANT workers")
 	flags.BoolVarP(&req.quiet, "quiet", "q", false, "Show only warnings and errors")
 	flags.BoolVarP(&req.verbose, "verbose", "v", false, "Show input activity, timings, and synthesis interval counts")
@@ -131,6 +137,8 @@ func (r request) validate(files []fileOption) error {
 		return errors.New("--out is required")
 	case r.workers < 1:
 		return errors.New("--workers must be at least 1")
+	case r.gridIndex != "" && !isHTTP(r.overrides["grid.moo"]):
+		return errors.New("--grid-index requires a direct HTTP(S) --grid URL")
 	}
 	if r.inputDir != "" {
 		return nil

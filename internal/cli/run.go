@@ -20,6 +20,8 @@ type inputRecord struct {
 	ResolvedURL    string `json:"resolved_url,omitempty"`
 	SizeBytes      int64  `json:"size_bytes"`
 	VerifiedSHA256 string `json:"verified_sha256,omitempty"`
+	SHA256         string `json:"sha256,omitempty"`
+	ExpectedSHA256 string `json:"expected_sha256,omitempty"`
 	ETag           string `json:"etag,omitempty"`
 	Override       bool   `json:"override,omitempty"`
 }
