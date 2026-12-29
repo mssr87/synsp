@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-package cli
+package synthesis
 
 import (
 	"errors"
@@ -8,10 +8,9 @@ import (
 	"math"
 
 	"github.com/mssr87/gofant"
-	"github.com/spf13/pflag"
 )
 
-type scientificSettings struct {
+type Settings struct {
 	Temperature     *float64  `yaml:"temperature_k"`
 	LogGravity      *float64  `yaml:"log_g"`
 	Metallicity     *float64  `yaml:"atmosphere_metallicity_dex"`
@@ -29,14 +28,14 @@ type scientificSettings struct {
 	AllowEndpoint   *bool     `yaml:"allow_grid_endpoint"`
 }
 
-type scientificNumber struct {
-	flag, key, help string
-	value           **float64
-	required        bool
+type NumberField struct {
+	Flag, Key, Help string
+	Value           **float64
+	Required        bool
 }
 
-func (s *scientificSettings) numbers() []scientificNumber {
-	return []scientificNumber{
+func (s *Settings) Numbers() []NumberField {
+	return []NumberField{
 		{"temperature", "temperature_k", "Effective temperature in kelvin", &s.Temperature, true},
 		{"log-g", "log_g", "Log10 surface gravity in cgs", &s.LogGravity, true},
 		{"metallicity", "atmosphere_metallicity_dex", "Atmosphere grid metallicity [Fe/H] in dex", &s.Metallicity, true},
@@ -52,51 +51,26 @@ func (s *scientificSettings) numbers() []scientificNumber {
 	}
 }
 
-func registerScienceFlags(flags *pflag.FlagSet, settings *scientificSettings) func() bool {
-	numbers := settings.numbers()
-	values := make([]*float64, len(numbers))
-	for i, number := range numbers {
-		values[i] = flags.Float64(number.flag, 0, number.help)
-	}
-	micro := flags.Float64("microturbulence", 0, "Uniform microturbulence in km/s")
-	endpoint := flags.Bool("allow-grid-endpoint", false, "Allow endpoint selection outside the atmosphere grid")
-	return func() bool {
-		changed := false
-		for i, number := range numbers {
-			if flags.Changed(number.flag) {
-				*number.value, changed = values[i], true
-			}
-		}
-		if flags.Changed("microturbulence") {
-			settings.Microturbulence, changed = []float64{*micro}, true
-		}
-		if flags.Changed("allow-grid-endpoint") {
-			settings.AllowEndpoint, changed = endpoint, true
-		}
-		return changed
-	}
-}
-
-func (s scientificSettings) validate(complete bool) error {
-	for _, number := range s.numbers() {
-		if *number.value == nil {
-			if complete && number.required {
-				return fmt.Errorf("settings.%s is required with native settings", number.key)
+func (s Settings) Validate(complete bool) error {
+	for _, number := range s.Numbers() {
+		if *number.Value == nil {
+			if complete && number.Required {
+				return fmt.Errorf("settings.%s is required with native settings", number.Key)
 			}
 			continue
 		}
-		value := **number.value
+		value := **number.Value
 		if !finite(value) {
-			return fmt.Errorf("settings.%s (--%s) must be finite", number.key, number.flag)
+			return fmt.Errorf("settings.%s (--%s) must be finite", number.Key, number.Flag)
 		}
-		switch number.flag {
+		switch number.Flag {
 		case "temperature", "wavelength-start", "wavelength-end", "wavelength-step", "interval-width":
 			if value <= 0 {
-				return fmt.Errorf("settings.%s (--%s) must be positive", number.key, number.flag)
+				return fmt.Errorf("settings.%s (--%s) must be positive", number.Key, number.Flag)
 			}
 		case "gaussian-fwhm", "output-step":
 			if value < 0 {
-				return fmt.Errorf("settings.%s (--%s) must be nonnegative", number.key, number.flag)
+				return fmt.Errorf("settings.%s (--%s) must be nonnegative", number.Key, number.Flag)
 			}
 		case "disk-position-mu":
 			if value < 0 || value > 1 {
@@ -134,7 +108,7 @@ func (s scientificSettings) validate(complete bool) error {
 	return nil
 }
 
-func (s scientificSettings) apply(o *gofant.RunOptions) {
+func (s Settings) Apply(o *gofant.RunOptions) {
 	set := func(dst, src *float64) {
 		if src != nil {
 			*dst = *src
@@ -175,7 +149,7 @@ func (s scientificSettings) apply(o *gofant.RunOptions) {
 	}
 }
 
-func validateNativeRange(o gofant.RunOptions) error {
+func ValidateRange(o gofant.RunOptions) error {
 	span := o.Span
 	if err := validateSampleCount(span.StartAngstrom, span.EndAngstrom, span.StepAngstrom); err != nil {
 		return err

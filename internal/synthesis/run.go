@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-package cli
+package synthesis
 
 import (
 	"context"
@@ -12,9 +12,11 @@ import (
 
 	"github.com/mssr87/gofant"
 	"github.com/mssr87/gofant/pfantio"
+
+	"github.com/mssr87/synsp/internal/datasets"
 )
 
-type inputRecord struct {
+type InputRecord struct {
 	Path           string `json:"path,omitempty"`
 	URL            string `json:"url,omitempty"`
 	ResolvedURL    string `json:"resolved_url,omitempty"`
@@ -28,18 +30,18 @@ type inputRecord struct {
 	Override       bool   `json:"override,omitempty"`
 }
 
-type sourceRecord struct {
+type SourceRecord struct {
 	DatasetStrategy string                    `json:"dataset_strategy,omitempty"`
 	Mode            string                    `json:"mode"`
 	InputDir        string                    `json:"input_dir,omitempty"`
-	Preset          *datasetID                `json:"preset,omitempty"`
-	Config          *inputRecord              `json:"config,omitempty"`
-	Files           map[string]inputRecord    `json:"files"`
-	PresetOverrides map[string]presetOverride `json:"preset_overrides,omitempty"`
+	Preset          *datasets.ID              `json:"preset,omitempty"`
+	Config          *InputRecord              `json:"config,omitempty"`
+	Files           map[string]InputRecord    `json:"files"`
+	PresetOverrides map[string]PresetOverride `json:"preset_overrides,omitempty"`
 }
 
-type presetOverride struct {
-	datasetID
+type PresetOverride struct {
+	datasets.ID
 	ExpectedSHA256    string `json:"expected_sha256"`
 	ReplacementFile   string `json:"replacement_file,omitempty"`
 	ReplacementConfig bool   `json:"replacement_config,omitempty"`
@@ -50,21 +52,27 @@ type runSource struct {
 	open   func(string) (io.ReadCloser, error)
 	close  func() error
 	check  func() error
-	record sourceRecord
+	record SourceRecord
 }
 
-func synthesize(ctx context.Context, req request, report runReport, client *http.Client) error {
-	if err := outputAvailable(req.out); err != nil {
+func Run(ctx context.Context, req Request, report Progress, client *http.Client) error {
+	if err := req.Validate(); err != nil {
+		return err
+	}
+	if err := req.Science.Validate(false); err != nil {
+		return err
+	}
+	if err := outputAvailable(req.Out); err != nil {
 		return err
 	}
 	var options gofant.RunOptions
-	if req.native != nil {
-		if err := req.native.validate(true); err != nil {
+	if req.Native != nil {
+		if err := req.Native.Validate(true); err != nil {
 			return err
 		}
-		req.native.apply(&options)
-		req.science.apply(&options)
-		if err := validateNativeRange(options); err != nil {
+		req.Native.Apply(&options)
+		req.Science.Apply(&options)
+		if err := ValidateRange(options); err != nil {
 			return err
 		}
 	}
@@ -72,7 +80,7 @@ func synthesize(ctx context.Context, req request, report runReport, client *http
 	report.statusf("Loading PFANT inputs")
 	var source runSource
 	var err error
-	if req.preset != "" || len(req.datasets) != 0 {
+	if req.Preset != "" || len(req.Datasets) != 0 {
 		source, err = openManagedInputs(ctx, client, req, report)
 	} else {
 		source, err = openInputs(ctx, client, req, report)
@@ -88,15 +96,15 @@ func synthesize(ctx context.Context, req request, report runReport, client *http
 
 	var inputs gofant.Inputs
 	switch {
-	case req.native != nil:
+	case req.Native != nil:
 		inputs, err = readPFANTCatalogs(source, &options)
-	case req.scienceChanged:
+	case req.ScienceChanged:
 		options, err = decodePFANTFile(source.open, "main.dat", gofant.ReadPFANTRunOptions)
 		if err != nil {
 			return err
 		}
-		req.science.apply(&options)
-		if err := validateNativeRange(options); err != nil {
+		req.Science.Apply(&options)
+		if err := ValidateRange(options); err != nil {
 			return err
 		}
 		inputs, err = readPFANTCatalogs(source, &options)
@@ -108,7 +116,7 @@ func synthesize(ctx context.Context, req request, report runReport, client *http
 	if err != nil {
 		return err
 	}
-	source.record.Config = req.config
+	source.record.Config = req.Config
 	var local, remote bool
 	for _, file := range source.record.Files {
 		local = local || file.Path != ""
@@ -122,8 +130,8 @@ func synthesize(ctx context.Context, req request, report runReport, client *http
 	default:
 		source.record.Mode = "local"
 	}
-	options.Workers = req.workers
-	options.Progress = report.synthesisProgress()
+	options.Workers = req.Workers
+	options.Progress = report.Intervals
 	report.statusf("Synthesizing spectrum")
 	report.detailf("GoFANT worker limit: %d", options.Workers)
 	result, err := inputs.Run(ctx, options)
@@ -144,17 +152,19 @@ func synthesize(ctx context.Context, req request, report runReport, client *http
 	}
 	warnings := runWarnings(result)
 	for _, warning := range warnings {
-		fmt.Fprintf(report.stderr, "synsp: warning: %s\n", warning)
+		if report.Warning != nil {
+			report.Warning(warning)
+		}
 	}
-	if err := writeBundle(ctx, req.out, source.record, options, result, warnings); err != nil {
+	if err := writeBundle(ctx, req.Out, source.record, options, result, warnings); err != nil {
 		return err
 	}
-	if !report.quiet {
+	if report.Completed != nil {
 		samples := len(result.Spectrum.WavelengthsAngstrom)
 		if result.Broadened != nil {
 			samples = len(result.Broadened.WavelengthsAngstrom)
 		}
-		report.statusf("Wrote %d samples to %s (%s)", samples, req.out, time.Since(started).Round(time.Millisecond))
+		report.Completed(req.Out, samples, time.Since(started).Round(time.Millisecond))
 	}
 	return nil
 }

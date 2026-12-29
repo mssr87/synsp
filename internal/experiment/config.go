@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-package cli
+package experiment
 
 import (
 	"context"
@@ -15,61 +15,60 @@ import (
 
 	"github.com/mssr87/gofant"
 	"go.yaml.in/yaml/v3"
+
+	"github.com/mssr87/synsp/internal/datasets"
+	"github.com/mssr87/synsp/internal/inputio"
+	"github.com/mssr87/synsp/internal/synthesis"
 )
 
-type initSelection struct {
-	preset, version, inputDir string
+type Selection struct {
+	Preset, Version, InputDir string
 }
 
-type configInitializer struct{ datasetManager }
+// Initializer reads preset metadata or PFANT run settings to seed a native configuration.
+type Initializer struct{ Datasets datasets.Manager }
 
-func (i configInitializer) catalog(ctx context.Context) (datasetCatalog, error) {
-	manifest, err := readManifest(ctx, i.client)
-	catalog := datasetCatalog{manifest: manifest, Online: err == nil}
-	if err != nil {
-		catalog.Notice = "Remote manifest unavailable. Cached dataset metadata is shown where available."
-	}
-	// The initializer reads existing cache metadata without refreshing the cached manifest.
-	return i.browse(ctx, catalog, false)
+func (i Initializer) Catalog(ctx context.Context) (datasets.Catalog, error) {
+	return i.Datasets.Inspect(ctx)
 }
 
-func (i configInitializer) prepare(ctx context.Context, selection initSelection, catalog datasetCatalog) (synthConfig, datasetResolution, error) {
-	config := synthConfig{Version: 1, Settings: &scientificSettings{}}
-	var resolution datasetResolution
+func (i Initializer) Prepare(ctx context.Context, selection Selection, catalog datasets.Catalog) (synthesis.Config, datasets.Resolution, error) {
+	config := synthesis.Config{Version: 1, Settings: &synthesis.Settings{}}
+	var resolution datasets.Resolution
 	var reader io.ReadCloser
-	if selection.preset != "" {
-		id := datasetID{"examples/" + strings.TrimPrefix(selection.preset, "examples/"), selection.version}
-		cache, err := i.openStatusCache()
+	if selection.Preset != "" {
+		id := datasets.ID{Key: "examples/" + strings.TrimPrefix(selection.Preset, "examples/"), Version: selection.Version}
+		cache, err := i.Datasets.OpenStatusCache()
 		if err != nil {
 			return config, resolution, err
 		}
-		if cache.root != nil {
-			defer cache.root.Close()
+		if cache.Available() {
+			defer cache.Close()
 		}
-		if catalog.manifest == nil && !catalog.Online && catalog.Notice == "" {
-			catalog, err = i.catalog(ctx)
+		if !catalog.HasManifest() && !catalog.Online && catalog.Notice == "" {
+			catalog, err = i.Catalog(ctx)
 			if err != nil {
 				return config, resolution, err
 			}
 		}
 		if catalog.Online {
-			resolution, err = catalog.manifest.resolve(id)
-		} else if cache.root != nil {
-			resolution, err = cache.cachedResolution(ctx, id, false)
+			resolution, err = catalog.Resolve(id)
+		} else if cache.Available() {
+			resolution, err = cache.FindResolution(ctx, id, false)
 		} else {
 			err = fmt.Errorf("preset %s requires the remote manifest or a saved local resolution", id)
 		}
 		if err != nil {
 			return config, resolution, err
 		}
-		preset, err := resolution.preset()
+		preset, err := synthesis.PresetFiles(resolution)
 		if err != nil {
 			return config, resolution, err
 		}
 		main := preset.Files["main.dat"]
-		if cache.root != nil {
-			reader, _, err = cache.openVerified(ctx, main)
-			if err != nil && !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, errArtifactIntegrity) {
+		if cache.Available() {
+			reader, err = cache.OpenVerified(ctx, main)
+			if err != nil && !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, datasets.ErrIntegrity) {
 				return config, resolution, fmt.Errorf("read preset settings %s: %w", id, err)
 			}
 		}
@@ -77,14 +76,14 @@ func (i configInitializer) prepare(ctx context.Context, selection initSelection,
 			if !catalog.Online {
 				return config, resolution, fmt.Errorf("verified main.dat for %s is unavailable offline", id)
 			}
-			reader, _, err = openRemoteArtifact(ctx, i.client, main)
+			reader, _, err = main.OpenRemote(ctx, i.Datasets.Client)
 			if err != nil {
 				return config, resolution, err
 			}
 		}
 		config.Preset, config.PresetVersion = strings.TrimPrefix(id.Key, "examples/"), id.Version
-	} else if selection.inputDir != "" {
-		dir, err := filepath.Abs(selection.inputDir)
+	} else if selection.InputDir != "" {
+		dir, err := filepath.Abs(selection.InputDir)
 		if err != nil {
 			return config, resolution, err
 		}
@@ -108,7 +107,7 @@ func (i configInitializer) prepare(ctx context.Context, selection initSelection,
 	} else {
 		return config, resolution, nil
 	}
-	options, err := gofant.ReadPFANTRunOptions(contextReader{ctx, reader})
+	options, err := gofant.ReadPFANTRunOptions(inputio.ContextReader{Context: ctx, Reader: reader})
 	if err := errors.Join(err, reader.Close()); err != nil {
 		return config, resolution, fmt.Errorf("read PFANT main.dat: %w", err)
 	}
@@ -116,8 +115,8 @@ func (i configInitializer) prepare(ctx context.Context, selection initSelection,
 	return config, resolution, nil
 }
 
-func settingsFromPFANT(o gofant.RunOptions) *scientificSettings {
-	s := &scientificSettings{
+func settingsFromPFANT(o gofant.RunOptions) *synthesis.Settings {
+	s := &synthesis.Settings{
 		Temperature: &o.Target.TemperatureK, LogGravity: &o.Target.LogGravityCGS, Metallicity: &o.Target.FeH,
 		Abundance: &o.Composition.AbundanceOffsetDex, Hydrogen: o.HydrogenMetallicityDex,
 		Start: &o.Span.StartAngstrom, End: &o.Span.EndAngstrom, Step: &o.Span.StepAngstrom, Interval: &o.IntervalWidthAngstrom,
@@ -135,28 +134,32 @@ func settingsFromPFANT(o gofant.RunOptions) *scientificSettings {
 	return s
 }
 
-func validateInitializedConfig(config synthConfig) error {
+func Validate(config synthesis.Config) error {
 	if config.Settings == nil {
 		return errors.New("enter the synthesis settings")
 	}
-	if err := config.Settings.validate(true); err != nil {
+	if err := config.Settings.Validate(true); err != nil {
 		return err
 	}
 	var options gofant.RunOptions
-	config.Settings.apply(&options)
-	if err := validateNativeRange(options); err != nil {
+	config.Settings.Apply(&options)
+	if err := synthesis.ValidateRange(options); err != nil {
 		return err
 	}
-	req := request{workers: 1, out: "results", overrides: make(map[string]string), version: defaultPresetVersion}
-	if err := req.applyConfig(config, ".", synthFileOptions, false); err != nil {
-		return err
-	}
-	return req.validate(synthFileOptions)
+	return ValidateInputs(config)
 }
 
-func renderInitializedConfig(config synthConfig, out string, template bool) ([]byte, error) {
+func ValidateInputs(config synthesis.Config) error {
+	req := synthesis.Request{Overrides: make(map[string]string), Version: synthesis.DefaultPresetVersion}
+	if err := req.ApplyConfig(config, ".", false); err != nil {
+		return err
+	}
+	return req.ValidateInputs()
+}
+
+func Render(config synthesis.Config, out string, template bool) ([]byte, error) {
 	if !template {
-		if err := validateInitializedConfig(config); err != nil {
+		if err := Validate(config); err != nil {
 			return nil, err
 		}
 	}
@@ -198,14 +201,14 @@ func renderInitializedConfig(config synthConfig, out string, template bool) ([]b
 		case "preset_version":
 			node.LineComment = "Exact version of the published setup and its dependency pins."
 		case "settings":
-			for _, number := range config.Settings.numbers() {
+			for _, number := range config.Settings.Numbers() {
 				for j := 0; j < len(node.Content); j += 2 {
-					if node.Content[j].Value != number.key {
+					if node.Content[j].Value != number.Key {
 						continue
 					}
 					value := node.Content[j+1]
-					value.LineComment = number.help + "."
-					if template && number.required {
+					value.LineComment = number.Help + "."
+					if template && number.Required {
 						value.LineComment = "Required. " + value.LineComment
 					}
 				}
@@ -224,7 +227,7 @@ func renderInitializedConfig(config synthConfig, out string, template bool) ([]b
 	return yaml.Marshal(&document)
 }
 
-func writeInitializedConfig(ctx context.Context, stdout io.Writer, destination string, data []byte, force bool) error {
+func Write(ctx context.Context, stdout io.Writer, destination string, data []byte, force bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -232,7 +235,7 @@ func writeInitializedConfig(ctx context.Context, stdout io.Writer, destination s
 		_, err := stdout.Write(data)
 		return err
 	}
-	if err := initDestinationAvailable(destination, force); err != nil {
+	if err := DestinationAvailable(destination, force); err != nil {
 		return err
 	}
 	stage, err := os.CreateTemp(filepath.Dir(destination), ".synsp-config-*")
@@ -258,7 +261,7 @@ func writeInitializedConfig(ctx context.Context, stdout io.Writer, destination s
 	return nil
 }
 
-func initDestinationAvailable(destination string, force bool) error {
+func DestinationAvailable(destination string, force bool) error {
 	info, err := os.Lstat(destination)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil

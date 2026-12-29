@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-package cli
+package datasets
 
 import (
 	"context"
@@ -11,53 +11,68 @@ import (
 	"io/fs"
 	"net/url"
 	"strings"
+
+	"github.com/mssr87/synsp/internal/inputio"
 )
 
-type datasetAvailability string
+type Availability string
 
 const (
-	datasetCached      datasetAvailability = "cached"
-	datasetPartial     datasetAvailability = "partial"
-	datasetRemote      datasetAvailability = "remote"
-	datasetUnavailable datasetAvailability = "unavailable"
+	Cached      Availability = "cached"
+	Partial     Availability = "partial"
+	Remote      Availability = "remote"
+	Unavailable Availability = "unavailable"
 )
 
-type datasetFileInfo struct {
-	datasetID
-	Bytes       int64            `json:"bytes"`
-	Cache       string           `json:"cache"`
-	URL         string           `json:"url"`
-	SHA256      string           `json:"sha256"`
-	HeaderIndex *datasetFileInfo `json:"header_index,omitempty"`
+type FileInfo struct {
+	ID
+	Bytes       int64     `json:"bytes"`
+	Cache       string    `json:"cache"`
+	URL         string    `json:"url"`
+	SHA256      string    `json:"sha256"`
+	HeaderIndex *FileInfo `json:"header_index,omitempty"`
 }
 
-type datasetInfo struct {
-	datasetFileInfo
-	Category     string              `json:"category"`
-	Status       datasetAvailability `json:"status"`
-	Remote       bool                `json:"remote"`
-	Range        bool                `json:"range_access"`
-	Tracked      bool                `json:"saved_resolution"`
-	Dependencies []datasetFileInfo   `json:"dependencies,omitempty"`
-	Problem      string              `json:"problem,omitempty"`
+type Info struct {
+	FileInfo
+	Category     string       `json:"category"`
+	Status       Availability `json:"status"`
+	Remote       bool         `json:"remote"`
+	Range        bool         `json:"range_access"`
+	Tracked      bool         `json:"saved_resolution"`
+	Dependencies []FileInfo   `json:"dependencies,omitempty"`
+	Problem      string       `json:"problem,omitempty"`
 }
 
-type datasetCatalog struct {
-	Items      []datasetInfo
+type Catalog struct {
+	Items      []Info
 	CacheBytes int64
 	Online     bool
 	Notice     string
-	manifest   datasetManifest
+	manifest   Manifest
 }
+
+// Inspect refreshes the catalog for read-only callers such as configuration generation.
+func (m Manager) Inspect(ctx context.Context) (Catalog, error) {
+	manifest, err := ReadManifest(ctx, m.Client)
+	catalog := Catalog{manifest: manifest, Online: err == nil}
+	if err != nil {
+		catalog.Notice = "Remote manifest unavailable. Cached dataset metadata is shown where available."
+	}
+	return m.Browse(ctx, catalog, false)
+}
+
+func (c Catalog) HasManifest() bool                 { return c.manifest != nil }
+func (c Catalog) Resolve(id ID) (Resolution, error) { return c.manifest.Resolve(id) }
 
 const savedManifestPath = "manifest.json"
 
-func (m datasetManager) list(ctx context.Context) ([]datasetInfo, error) {
-	manifest, err := readManifest(ctx, m.client)
+func (m Manager) List(ctx context.Context) ([]Info, error) {
+	manifest, err := ReadManifest(ctx, m.Client)
 	if err != nil {
 		return nil, err
 	}
-	cache, err := m.openStatusCache()
+	cache, err := m.OpenStatusCache()
 	if err != nil {
 		return nil, err
 	}
@@ -67,12 +82,12 @@ func (m datasetManager) list(ctx context.Context) ([]datasetInfo, error) {
 	return describeManifest(ctx, manifest, cache, true)
 }
 
-func (m datasetManager) info(ctx context.Context, selector datasetID) ([]string, []datasetInfo, error) {
-	manifest, err := readManifest(ctx, m.client)
+func (m Manager) Info(ctx context.Context, selector ID) ([]string, []Info, error) {
+	manifest, err := ReadManifest(ctx, m.Client)
 	if err != nil {
 		return nil, nil, err
 	}
-	selector.Key = manifest.datasetKey(selector.Key)
+	selector.Key = manifest.DatasetKey(selector.Key)
 	versions := sortedKeys(manifest[selector.Key])
 	if len(versions) == 0 {
 		return nil, nil, fmt.Errorf("dataset %s is absent from the manifest", selector.Key)
@@ -84,16 +99,16 @@ func (m datasetManager) info(ctx context.Context, selector datasetID) ([]string,
 		}
 		shown = []string{selector.Version}
 	}
-	cache, err := m.openStatusCache()
+	cache, err := m.OpenStatusCache()
 	if err != nil {
 		return nil, nil, err
 	}
 	if cache.root != nil {
 		defer cache.root.Close()
 	}
-	items := make([]datasetInfo, 0, len(shown))
+	items := make([]Info, 0, len(shown))
 	for _, version := range shown {
-		resolution, err := manifest.resolve(datasetID{selector.Key, version})
+		resolution, err := manifest.Resolve(ID{selector.Key, version})
 		if err != nil {
 			return nil, nil, err
 		}
@@ -102,15 +117,15 @@ func (m datasetManager) info(ctx context.Context, selector datasetID) ([]string,
 	return versions, items, nil
 }
 
-// browse refreshes the remote catalog or recomputes local status for the
+// Browse refreshes the remote catalog or recomputes local status for the
 // current catalog after an operation. Saved resolutions also work offline
 // when no manifest snapshot has been downloaded.
-func (m datasetManager) browse(ctx context.Context, previous datasetCatalog, refresh bool) (datasetCatalog, error) {
+func (m Manager) Browse(ctx context.Context, previous Catalog, refresh bool) (Catalog, error) {
 	current := previous
 	if refresh {
-		manifest, err := readManifest(ctx, m.client)
+		manifest, err := ReadManifest(ctx, m.Client)
 		if err == nil {
-			current = datasetCatalog{manifest: manifest, Online: true}
+			current = Catalog{manifest: manifest, Online: true}
 			if err := m.saveManifest(ctx, manifest); err != nil {
 				current.Notice = fmt.Sprintf("Could not save the offline catalog: %s", err)
 			}
@@ -122,7 +137,7 @@ func (m datasetManager) browse(ctx context.Context, previous datasetCatalog, ref
 			current.Notice = fmt.Sprintf("Manifest unavailable. Press r to retry. %s", err)
 		}
 	}
-	cache, err := m.openStatusCache()
+	cache, err := m.OpenStatusCache()
 	if err != nil {
 		return previous, err
 	}
@@ -164,18 +179,18 @@ func (m datasetManager) browse(ctx context.Context, previous datasetCatalog, ref
 	return current, nil
 }
 
-func (m datasetManager) saveManifest(ctx context.Context, manifest datasetManifest) error {
-	cache, err := openDatasetCache(m.dir, m.client, runReport{quiet: true}, true)
+func (m Manager) saveManifest(ctx context.Context, manifest Manifest) error {
+	cache, err := OpenCache(m.CacheDir, m.Client, true)
 	if err != nil {
 		return err
 	}
 	defer cache.root.Close()
 	// Store the published schema with public URLs. Pull always fetches fresh request URLs.
-	public := make(datasetManifest)
+	public := make(Manifest)
 	for key, versions := range manifest {
-		public[key] = make(map[string]artifact)
+		public[key] = make(map[string]Artifact)
 		for version, entry := range versions {
-			public[key][version] = (resolvedArtifact{datasetID{key, version}, entry}).public().artifact
+			public[key][version] = (ResolvedArtifact{ID{key, version}, entry}).public().Artifact
 		}
 	}
 	return cache.publish(ctx, savedManifestPath, func(w io.Writer) error {
@@ -183,20 +198,20 @@ func (m datasetManager) saveManifest(ctx context.Context, manifest datasetManife
 	})
 }
 
-func describeManifest(ctx context.Context, manifest datasetManifest, cache datasetCache, online bool) ([]datasetInfo, error) {
-	items := make([]datasetInfo, 0)
+func describeManifest(ctx context.Context, manifest Manifest, cache Cache, online bool) ([]Info, error) {
+	items := make([]Info, 0)
 	for _, key := range sortedKeys(manifest) {
 		for _, version := range sortedKeys(manifest[key]) {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			id := datasetID{key, version}
-			resolution, err := manifest.resolve(id)
+			id := ID{key, version}
+			resolution, err := manifest.Resolve(id)
 			if err != nil {
 				entry := manifest[key][version]
-				detail := datasetInfo{
-					datasetFileInfo: datasetFileInfo{datasetID: id, Cache: "invalid", URL: publicURL(entry.URL), SHA256: entry.SHA256},
-					Category:        datasetCategory(key), Status: datasetUnavailable, Problem: err.Error(),
+				detail := Info{
+					FileInfo: FileInfo{ID: id, Cache: "invalid", URL: inputio.PublicURL(entry.URL), SHA256: entry.SHA256},
+					Category: datasetCategory(key), Status: Unavailable, Problem: err.Error(),
 				}
 				if entry.Size != nil {
 					detail.Bytes = *entry.Size
@@ -210,12 +225,12 @@ func describeManifest(ctx context.Context, manifest datasetManifest, cache datas
 	return items, nil
 }
 
-func describeResolution(resolution datasetResolution, cache datasetCache, online bool) datasetInfo {
+func describeResolution(resolution Resolution, cache Cache, online bool) Info {
 	root := resolution.Entries[0]
-	info := datasetInfo{
-		datasetFileInfo: describeArtifact(root, cache),
-		Category:        datasetCategory(root.Key),
-		Remote:          online,
+	info := Info{
+		FileInfo: describeArtifact(root, cache),
+		Category: datasetCategory(root.Key),
+		Remote:   online,
 	}
 	for _, dependency := range resolution.Entries[1:] {
 		info.Dependencies = append(info.Dependencies, describeArtifact(dependency, cache))
@@ -223,12 +238,12 @@ func describeResolution(resolution datasetResolution, cache datasetCache, online
 	cached, total := 0, 0
 	for _, entry := range resolution.Entries {
 		total++
-		if cache.cacheStatus(entry.artifact) == "cached" {
+		if cache.cacheStatus(entry.Artifact) == "cached" {
 			cached++
 		}
-		if index, ok := entry.index(); ok {
+		if index, ok := entry.Index(); ok {
 			total++
-			if cache.cacheStatus(index.artifact) == "cached" {
+			if cache.cacheStatus(index.Artifact) == "cached" {
 				cached++
 			}
 			if address, err := url.Parse(entry.URL); err == nil && strings.HasSuffix(address.Path, ".moo") {
@@ -238,26 +253,26 @@ func describeResolution(resolution datasetResolution, cache datasetCache, online
 	}
 	switch {
 	case cached == total:
-		info.Status = datasetCached
+		info.Status = Cached
 	case cached > 0:
-		info.Status = datasetPartial
+		info.Status = Partial
 	case online:
-		info.Status = datasetRemote
+		info.Status = Remote
 	default:
-		info.Status = datasetUnavailable
+		info.Status = Unavailable
 	}
 	return info
 }
 
-func describeArtifact(entry resolvedArtifact, cache datasetCache) datasetFileInfo {
-	file := datasetFileInfo{
-		datasetID: entry.datasetID,
-		Bytes:     *entry.Size,
-		Cache:     cache.cacheStatus(entry.artifact),
-		URL:       publicURL(entry.URL),
-		SHA256:    entry.SHA256,
+func describeArtifact(entry ResolvedArtifact, cache Cache) FileInfo {
+	file := FileInfo{
+		ID:     entry.ID,
+		Bytes:  *entry.Size,
+		Cache:  cache.cacheStatus(entry.Artifact),
+		URL:    inputio.PublicURL(entry.URL),
+		SHA256: entry.SHA256,
 	}
-	if index, ok := entry.index(); ok {
+	if index, ok := entry.Index(); ok {
 		detail := describeArtifact(index, cache)
 		file.HeaderIndex = &detail
 	}
@@ -269,44 +284,44 @@ func datasetCategory(key string) string {
 	return category
 }
 
-func includeSavedDatasets(ctx context.Context, items []datasetInfo, cache datasetCache) ([]datasetInfo, error) {
+func includeSavedDatasets(ctx context.Context, items []Info, cache Cache) ([]Info, error) {
 	saved, err := cache.resolutions(ctx)
 	if err != nil {
 		return items, err
 	}
-	positions := make(map[datasetID]int, len(items))
+	positions := make(map[ID]int, len(items))
 	for i, item := range items {
-		positions[item.datasetID] = i
+		positions[item.ID] = i
 	}
 	// Put exact saved roots ahead of dependency-only fallback records.
 	for _, resolution := range saved {
-		if i, ok := positions[resolution.datasetID]; ok {
+		if i, ok := positions[resolution.ID]; ok {
 			items[i].Tracked = true
 		} else {
 			detail := describeResolution(resolution, cache, false)
 			detail.Tracked = true
-			positions[detail.datasetID] = len(items)
+			positions[detail.ID] = len(items)
 			items = append(items, detail)
 		}
 	}
 	for _, root := range saved {
 		manifest := root.manifest()
 		for _, dependency := range root.Entries[1:] {
-			if _, ok := positions[dependency.datasetID]; ok {
+			if _, ok := positions[dependency.ID]; ok {
 				continue
 			}
-			resolution, err := manifest.resolve(dependency.datasetID)
+			resolution, err := manifest.Resolve(dependency.ID)
 			if err != nil {
 				return items, err
 			}
-			positions[dependency.datasetID] = len(items)
+			positions[dependency.ID] = len(items)
 			items = append(items, describeResolution(resolution, cache, false))
 		}
 	}
 	return items, nil
 }
 
-func cacheDiskUsage(ctx context.Context, cache datasetCache) (int64, error) {
+func cacheDiskUsage(ctx context.Context, cache Cache) (int64, error) {
 	var size int64
 	err := fs.WalkDir(cache.root.FS(), ".", func(_ string, entry fs.DirEntry, err error) error {
 		if err != nil {

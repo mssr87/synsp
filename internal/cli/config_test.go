@@ -10,6 +10,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/mssr87/synsp/internal/synthesis"
+	"github.com/mssr87/synsp/internal/testfixture"
 )
 
 const fixtureNativeSettings = `settings:
@@ -52,7 +55,7 @@ func TestNativeConfigWithoutMain(t *testing.T) {
 	if err := os.Mkdir(dataDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	data := testInputs(t, 0.2)
+	data := testfixture.PFANT(t, 0.2)
 	for name, contents := range data {
 		writeConfigFixture(t, filepath.Join(dataDir, name), contents)
 	}
@@ -69,7 +72,7 @@ func TestNativeConfigWithoutMain(t *testing.T) {
 		"synth", "--config", config, "--molecule-list", list, "--out", out,
 	}, out, "post_processed")
 	compareSpectra(t, legacyOut, out)
-	if record.Inputs.Config == nil || record.Inputs.Config.Path != config || record.Inputs.Config.SHA256 != checksum([]byte(body)) {
+	if record.Inputs.Config == nil || record.Inputs.Config.Path != config || record.Inputs.Config.SHA256 != testfixture.Checksum([]byte(body)) {
 		t.Fatalf("missing config provenance: %+v", record.Inputs)
 	}
 	if _, ok := record.Inputs.Files["main.dat"]; ok {
@@ -96,11 +99,11 @@ inputs:
 }
 
 func TestNativePresetAndExplicitZeroOverrides(t *testing.T) {
-	f := newDatasetFixture(t)
-	f.manifest["examples/arcturus"]["v2.0.0"] = f.manifest["examples/arcturus"][defaultPresetVersion]
-	client := &http.Client{Transport: testTransport(f.serve)}
+	f := testfixture.NewDatasets(t)
+	f.Manifest["examples/arcturus"]["v2.0.0"] = f.Manifest["examples/arcturus"][synthesis.DefaultPresetVersion]
+	client := &http.Client{Transport: testfixture.Transport(f.Serve)}
 	dir := t.TempDir()
-	grid := writeConfigFixture(t, filepath.Join(dir, "local-grid.moo"), f.files["grid.moo"])
+	grid := writeConfigFixture(t, filepath.Join(dir, "local-grid.moo"), f.Files["grid.moo"])
 	settings := strings.Replace(fixtureNativeSettings, "atmosphere_metallicity_dex: 0", "atmosphere_metallicity_dex: -0.1", 1)
 	body := "version: 1\npreset: arcturus\npreset_version: v2.0.0\ninputs:\n  grid: local-grid.moo\n" + settings
 	config := writeConfigFixture(t, filepath.Join(dir, "experiment.yml"), []byte(body))
@@ -112,7 +115,7 @@ func TestNativePresetAndExplicitZeroOverrides(t *testing.T) {
 	if record.Inputs.Preset == nil || record.Inputs.Preset.Version != "v2.0.0" || record.Inputs.Files["grid.moo"].Path != grid {
 		t.Fatalf("unexpected preset or YAML-relative grid: %+v", record.Inputs)
 	}
-	if f.fullRequests["main.dat"] != 0 || !record.Inputs.PresetOverrides["main.dat"].ReplacementConfig {
+	if f.FullRequests["main.dat"] != 0 || !record.Inputs.PresetOverrides["main.dat"].ReplacementConfig {
 		t.Fatalf("native settings did not displace preset main.dat: %+v", record.Inputs)
 	}
 	got := record.Settings
@@ -123,8 +126,8 @@ func TestNativePresetAndExplicitZeroOverrides(t *testing.T) {
 }
 
 func TestLegacyScienceFlagsKeepMetallicitiesIndependent(t *testing.T) {
-	f := newDatasetFixture(t)
-	client := &http.Client{Transport: testTransport(f.serve)}
+	f := testfixture.NewDatasets(t)
+	client := &http.Client{Transport: testfixture.Transport(f.Serve)}
 	dir := t.TempDir()
 	args := []string{"synth", "--preset", "arcturus", "--cache-dir", filepath.Join(dir, "cache"), "--metallicity", "-0.25"}
 	var stderr bytes.Buffer
@@ -142,7 +145,7 @@ func TestLegacyScienceFlagsKeepMetallicitiesIndependent(t *testing.T) {
 }
 
 func TestInvalidNativeConfigFailsBeforeNetwork(t *testing.T) {
-	client := &http.Client{Transport: testTransport(func(w http.ResponseWriter, _ *http.Request) {
+	client := &http.Client{Transport: testfixture.Transport(func(w http.ResponseWriter, _ *http.Request) {
 		t.Error("invalid configuration attempted a network request")
 		http.Error(w, "unexpected request", http.StatusBadRequest)
 	})}

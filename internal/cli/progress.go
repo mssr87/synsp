@@ -6,6 +6,9 @@ import (
 	"fmt"
 	"io"
 	"time"
+
+	"github.com/mssr87/synsp/internal/datasets"
+	"github.com/mssr87/synsp/internal/synthesis"
 )
 
 type runReport struct {
@@ -37,5 +40,23 @@ func (r runReport) synthesisProgress() func(completed, total int) error {
 			lastUpdate = time.Now()
 		}
 		return nil
+	}
+}
+
+func (r runReport) synthesis() synthesis.Progress {
+	return synthesis.Progress{
+		Status: r.statusf, Detail: r.detailf, Intervals: r.synthesisProgress(),
+		Warning: func(message string) {
+			fmt.Fprintf(r.stderr, "synsp: warning: %s\n", message)
+		},
+		Completed: func(out string, samples int, elapsed time.Duration) {
+			r.statusf("Wrote %d samples to %s (%s)", samples, out, elapsed)
+		},
+	}
+}
+
+func (r runReport) datasetProgress(update datasets.Transfer) {
+	if update.Started {
+		r.statusf("Downloading %s", update.ID)
 	}
 }

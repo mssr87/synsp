@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-package cli
+package synthesis
 
 import (
 	"bytes"
@@ -16,14 +16,16 @@ import (
 	"time"
 
 	"github.com/mssr87/gofant/pfantio"
+
+	"github.com/mssr87/synsp/internal/inputio"
 )
 
-func openInputs(ctx context.Context, client *http.Client, req request, report runReport) (runSource, error) {
+func openInputs(ctx context.Context, client *http.Client, req Request, report Progress) (runSource, error) {
 	var inputDir string
 	var root *os.Root
 	var err error
-	if req.inputDir != "" {
-		inputDir, err = filepath.Abs(req.inputDir)
+	if req.InputDir != "" {
+		inputDir, err = filepath.Abs(req.InputDir)
 		if err != nil {
 			return runSource{}, err
 		}
@@ -32,7 +34,7 @@ func openInputs(ctx context.Context, client *http.Client, req request, report ru
 			return runSource{}, fmt.Errorf("open PFANT input directory: %w", err)
 		}
 	}
-	files := make(map[string]inputRecord)
+	files := make(map[string]InputRecord)
 	source, err := openSelectedGrid(ctx, client, root, req, report, files)
 	if err != nil {
 		if root != nil {
@@ -49,22 +51,22 @@ func openInputs(ctx context.Context, client *http.Client, req request, report ru
 			return errors.Join(closeGrid(), root.Close())
 		}
 	}
-	source.record = sourceRecord{InputDir: inputDir, Files: files}
+	source.record = SourceRecord{InputDir: inputDir, Files: files}
 	source.open = pfantOpener(ctx, client, root, req, report, files, nil)
 	return source, nil
 }
 
-func openSelectedGrid(ctx context.Context, client *http.Client, root *os.Root, req request, report runReport, files map[string]inputRecord) (runSource, error) {
+func openSelectedGrid(ctx context.Context, client *http.Client, root *os.Root, req Request, report Progress, files map[string]InputRecord) (runSource, error) {
 	var source runSource
 	var err error
-	address := req.overrides["grid.moo"]
+	address := req.Overrides["grid.moo"]
 	started := time.Now()
-	if isHTTP(address) {
+	if inputio.IsHTTP(address) {
 		report.detailf("Preparing remote atmosphere grid (grid.moo)")
-		source.grid, err = openHTTPGrid(ctx, client, address, req.gridIndex, files)
+		source.grid, err = openHTTPGrid(ctx, client, address, req.GridIndex, files)
 	} else {
 		report.detailf("Reading local atmosphere grid (grid.moo)")
-		var record inputRecord
+		var record InputRecord
 		source, record, err = openLocalGrid(ctx, root, address)
 		record.Override = address != ""
 		files["grid.moo"] = record
@@ -76,7 +78,7 @@ func openSelectedGrid(ctx context.Context, client *http.Client, root *os.Root, r
 }
 
 // Reuse explicit file and molecular-list handling for both input workflows.
-func pfantOpener(ctx context.Context, client *http.Client, root *os.Root, req request, report runReport, files map[string]inputRecord, pinned func(string) (io.ReadCloser, error)) func(string) (io.ReadCloser, error) {
+func pfantOpener(ctx context.Context, client *http.Client, root *os.Root, req Request, report Progress, files map[string]InputRecord, pinned func(string) (io.ReadCloser, error)) func(string) (io.ReadCloser, error) {
 	var list *moleculeListReader
 	remoteListKeys := make(map[string]string)
 	return func(name string) (io.ReadCloser, error) {
@@ -85,10 +87,10 @@ func pfantOpener(ctx context.Context, client *http.Client, root *os.Root, req re
 		}
 		key := name
 		label := name
-		override := req.overrides[name]
+		override := req.Overrides[name]
 		started := time.Now()
 		var data []byte
-		var record inputRecord
+		var record InputRecord
 		var err error
 		// GoFANT opens referenced catalogs before closing the list reader.
 		listEntry := list != nil && !list.closed
@@ -98,7 +100,7 @@ func pfantOpener(ctx context.Context, client *http.Client, root *os.Root, req re
 			}
 			override = ""
 			if root == nil && files["mollist.dat"].URL != "" {
-				label = publicURL(name)
+				label = inputio.PublicURL(name)
 				key = remoteListKeys[name]
 				if key == "" {
 					base := "mollist.dat:" + label
@@ -112,13 +114,13 @@ func pfantOpener(ctx context.Context, client *http.Client, root *os.Root, req re
 			}
 			data, record, err = readListEntry(ctx, client, root, files["mollist.dat"], name)
 		} else {
-			if name == "mollist.dat" && req.overrides["molecules.dat"] != "" {
+			if name == "mollist.dat" && req.Overrides["molecules.dat"] != "" {
 				return nil, fs.ErrNotExist
 			}
 			if override == "" && pinned != nil {
 				return pinned(name)
 			}
-			if isHTTP(override) {
+			if inputio.IsHTTP(override) {
 				report.detailf("Downloading %s", name)
 			}
 			data, record, err = readInput(ctx, client, root, name, override)
@@ -157,7 +159,7 @@ func (r *moleculeListReader) Close() error {
 	return nil
 }
 
-func readListEntry(ctx context.Context, client *http.Client, root *os.Root, list inputRecord, name string) ([]byte, inputRecord, error) {
+func readListEntry(ctx context.Context, client *http.Client, root *os.Root, list InputRecord, name string) ([]byte, InputRecord, error) {
 	if root != nil {
 		return readInput(ctx, client, root, name, "")
 	}
@@ -166,30 +168,30 @@ func readListEntry(ctx context.Context, client *http.Client, root *os.Root, list
 	}
 	dir, err := os.OpenRoot(filepath.Dir(list.Path))
 	if err != nil {
-		return nil, inputRecord{}, err
+		return nil, InputRecord{}, err
 	}
 	defer dir.Close()
 	return readInput(ctx, client, dir, name, "")
 }
 
-func readInput(ctx context.Context, client *http.Client, root *os.Root, name, override string) ([]byte, inputRecord, error) {
-	if isHTTP(override) {
+func readInput(ctx context.Context, client *http.Client, root *os.Root, name, override string) ([]byte, InputRecord, error) {
+	if inputio.IsHTTP(override) {
 		return readHTTPInput(ctx, client, override)
 	}
 	file, path, err := openLocalInput(root, name, override)
 	if err != nil {
-		return nil, inputRecord{}, err
+		return nil, InputRecord{}, err
 	}
 	defer file.Close()
 	info, err := file.Stat()
 	if err != nil {
-		return nil, inputRecord{}, err
+		return nil, InputRecord{}, err
 	}
 	if !info.Mode().IsRegular() {
-		return nil, inputRecord{}, fmt.Errorf("PFANT input %q must be a regular file", path)
+		return nil, InputRecord{}, fmt.Errorf("PFANT input %q must be a regular file", path)
 	}
-	data, err := io.ReadAll(contextReader{ctx, file})
-	return data, inputRecord{Path: path}, err
+	data, err := io.ReadAll(inputio.ContextReader{Context: ctx, Reader: file})
+	return data, InputRecord{Path: path}, err
 }
 
 // Open defaults within the PFANT directory and explicit paths from the shell's working directory.
@@ -209,10 +211,10 @@ func openLocalInput(root *os.Root, name, override string) (*os.File, string, err
 	return file, path, err
 }
 
-func openLocalGrid(ctx context.Context, root *os.Root, override string) (runSource, inputRecord, error) {
+func openLocalGrid(ctx context.Context, root *os.Root, override string) (runSource, InputRecord, error) {
 	file, gridPath, err := openLocalInput(root, "grid.moo", override)
 	if err != nil {
-		return runSource{}, inputRecord{}, fmt.Errorf("open MARCS grid: %w", err)
+		return runSource{}, InputRecord{}, fmt.Errorf("open MARCS grid: %w", err)
 	}
 	opened := false
 	defer func() {
@@ -222,24 +224,24 @@ func openLocalGrid(ctx context.Context, root *os.Root, override string) (runSour
 	}()
 	info, err := file.Stat()
 	if err != nil {
-		return runSource{}, inputRecord{}, err
+		return runSource{}, InputRecord{}, err
 	}
 	if !info.Mode().IsRegular() {
-		return runSource{}, inputRecord{}, fmt.Errorf("MARCS grid %q must be a regular file", gridPath)
+		return runSource{}, InputRecord{}, fmt.Errorf("MARCS grid %q must be a regular file", gridPath)
 	}
 	source, err := prepareLocalGrid(file, info, gridPath)
 	if err != nil {
-		return runSource{}, inputRecord{}, err
+		return runSource{}, InputRecord{}, err
 	}
 	digest := sha256.New()
-	n, err := io.Copy(digest, contextReader{ctx, io.NewSectionReader(file, 0, info.Size())})
+	n, err := io.Copy(digest, inputio.ContextReader{Context: ctx, Reader: io.NewSectionReader(file, 0, info.Size())})
 	if err != nil {
-		return runSource{}, inputRecord{}, fmt.Errorf("hash MARCS grid: %w", err)
+		return runSource{}, InputRecord{}, fmt.Errorf("hash MARCS grid: %w", err)
 	}
 	if n != info.Size() {
-		return runSource{}, inputRecord{}, fmt.Errorf("MARCS grid %q changed while reading", gridPath)
+		return runSource{}, InputRecord{}, fmt.Errorf("MARCS grid %q changed while reading", gridPath)
 	}
-	record := inputRecord{Path: gridPath, SizeBytes: n, SHA256: fmt.Sprintf("%x", digest.Sum(nil))}
+	record := InputRecord{Path: gridPath, SizeBytes: n, SHA256: fmt.Sprintf("%x", digest.Sum(nil))}
 	opened = true
 	return source, record, nil
 }
@@ -262,16 +264,4 @@ func prepareLocalGrid(file *os.File, info fs.FileInfo, path string) (runSource, 
 			return nil
 		},
 	}, nil
-}
-
-type contextReader struct {
-	ctx context.Context
-	r   io.Reader
-}
-
-func (r contextReader) Read(p []byte) (int, error) {
-	if err := r.ctx.Err(); err != nil {
-		return 0, err
-	}
-	return r.r.Read(p)
 }

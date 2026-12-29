@@ -14,26 +14,29 @@ import (
 
 	"github.com/charmbracelet/x/term"
 	"github.com/spf13/cobra"
+
+	"github.com/mssr87/synsp/internal/datasets"
+	"github.com/mssr87/synsp/internal/tui/datasetbrowser"
 )
 
 type datasetTerminal struct {
 	interactive func(io.Reader, io.Writer) bool
-	start       func(context.Context, datasetManager, io.Reader, io.Writer) error
+	start       func(context.Context, datasetbrowser.Service, io.Reader, io.Writer) error
 }
 
 func datasetsCommand(client *http.Client, cacheDir *string) *cobra.Command {
-	return datasetCommands(client, cacheDir, datasetTerminal{isDatasetTerminal, runDatasetTUI})
+	return datasetCommands(client, cacheDir, datasetTerminal{isInteractiveTerminal, datasetbrowser.Run})
 }
 
-func isDatasetTerminal(in io.Reader, out io.Writer) bool {
+func isInteractiveTerminal(in io.Reader, out io.Writer) bool {
 	reader, inOK := in.(*os.File)
 	writer, outOK := out.(*os.File)
 	return inOK && outOK && os.Getenv("TERM") != "dumb" && term.IsTerminal(reader.Fd()) && term.IsTerminal(writer.Fd())
 }
 
 func datasetCommands(client *http.Client, cacheDir *string, terminal datasetTerminal) *cobra.Command {
-	manager := func() datasetManager { return datasetManager{client: client, dir: *cacheDir} }
-	datasets := &cobra.Command{
+	manager := func() datasets.Manager { return datasets.Manager{Client: client, CacheDir: *cacheDir} }
+	group := &cobra.Command{
 		Use: "datasets", Short: "Manage published datasets and example setups", Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			in, out := cmd.InOrStdin(), cmd.OutOrStdout()
@@ -51,7 +54,7 @@ func datasetCommands(client *http.Client, cacheDir *string, terminal datasetTerm
 		},
 	}
 	list.Flags().BoolVar(&asJSON, "json", false, "Print dataset versions and cache status as JSON")
-	datasets.AddCommand(list)
+	group.AddCommand(list)
 	for _, action := range []struct {
 		name, description string
 	}{
@@ -67,7 +70,7 @@ func datasetCommands(client *http.Client, cacheDir *string, terminal datasetTerm
 				if cmd.Flags().Changed("version") && version == "" {
 					return fmt.Errorf("--version requires an exact version")
 				}
-				selector, err := parseDatasetSelector(args[0], version)
+				selector, err := datasets.ParseSelector(args[0], version)
 				if err != nil {
 					return err
 				}
@@ -75,21 +78,25 @@ func datasetCommands(client *http.Client, cacheDir *string, terminal datasetTerm
 					return showDatasetInfo(cmd.Context(), manager(), cmd.OutOrStdout(), selector)
 				}
 				report := runReport{stderr: cmd.ErrOrStderr()}
-				result, err := manager().perform(cmd.Context(), selector, datasetAction(action.name), report, nil)
+				result, err := manager().Perform(cmd.Context(), selector, datasets.Action(action.name), report.datasetProgress)
 				if err == nil {
-					report.statusf("%s", result)
+					if action.name == string(datasets.Remove) {
+						report.statusf("Removed %s and %d unshared cached files", result.ID, result.Removed)
+					} else {
+						report.statusf("Verified %s in %s", result.ID, result.CacheDir)
+					}
 				}
 				return err
 			},
 		}
 		cmd.Flags().StringVar(&version, "version", "", "Exact dataset version (alternative to ID@VERSION)")
-		datasets.AddCommand(cmd)
+		group.AddCommand(cmd)
 	}
-	return datasets
+	return group
 }
 
-func listDatasets(ctx context.Context, manager datasetManager, out io.Writer, asJSON bool) error {
-	items, err := manager.list(ctx)
+func listDatasets(ctx context.Context, manager datasets.Manager, out io.Writer, asJSON bool) error {
+	items, err := manager.List(ctx)
 	if err != nil {
 		return err
 	}
@@ -111,8 +118,8 @@ func listDatasets(ctx context.Context, manager datasetManager, out io.Writer, as
 	return w.Flush()
 }
 
-func showDatasetInfo(ctx context.Context, manager datasetManager, w io.Writer, selector datasetID) error {
-	versions, items, err := manager.info(ctx, selector)
+func showDatasetInfo(ctx context.Context, manager datasets.Manager, w io.Writer, selector datasets.ID) error {
+	versions, items, err := manager.Info(ctx, selector)
 	if err != nil {
 		return err
 	}
@@ -123,7 +130,7 @@ func showDatasetInfo(ctx context.Context, manager datasetManager, w io.Writer, s
 		if _, err := fmt.Fprintln(w); err != nil {
 			return err
 		}
-		if err := writeDatasetFile(w, "Dataset", item.datasetFileInfo); err != nil {
+		if err := writeDatasetFile(w, "Dataset", item.FileInfo); err != nil {
 			return err
 		}
 		for _, dep := range item.Dependencies {
@@ -135,8 +142,8 @@ func showDatasetInfo(ctx context.Context, manager datasetManager, w io.Writer, s
 	return nil
 }
 
-func writeDatasetFile(w io.Writer, label string, file datasetFileInfo) error {
-	if _, err := fmt.Fprintf(w, "%s: %s (%d bytes, %s)\n  SHA-256: %s\n", label, file.datasetID, file.Bytes, file.Cache, file.SHA256); err != nil {
+func writeDatasetFile(w io.Writer, label string, file datasets.FileInfo) error {
+	if _, err := fmt.Fprintf(w, "%s: %s (%d bytes, %s)\n  SHA-256: %s\n", label, file.ID, file.Bytes, file.Cache, file.SHA256); err != nil {
 		return err
 	}
 	if index := file.HeaderIndex; index != nil {

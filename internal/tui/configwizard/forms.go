@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-package cli
+package configwizard
 
 import (
 	"errors"
@@ -9,6 +9,10 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/huh/v2"
+
+	"github.com/mssr87/synsp/internal/datasets"
+	"github.com/mssr87/synsp/internal/synthesis"
+	"github.com/mssr87/synsp/internal/tui"
 )
 
 func (m *initWizard) enter(stage wizardStage) tea.Cmd {
@@ -27,7 +31,7 @@ func (m *initWizard) enter(stage wizardStage) tea.Cmd {
 			options := make([]huh.Option[string], 0)
 			for _, row := range m.catalog.Items {
 				if strings.HasPrefix(row.Key, "examples/") && row.Problem == "" {
-					options = append(options, huh.NewOption(wizardDatasetLabel(row), row.datasetID.String()))
+					options = append(options, huh.NewOption(wizardDatasetLabel(row), row.ID.String()))
 				}
 			}
 			if len(options) == 0 {
@@ -43,7 +47,7 @@ func (m *initWizard) enter(stage wizardStage) tea.Cmd {
 		switch {
 		case m.config.InputDir != "":
 			groups = []*huh.Group{huh.NewGroup(huh.NewNote().Title("Use the imported PFANT data directory").
-				Description(terminalText(m.config.InputDir)).Next(true))}
+				Description(tui.Text(m.config.InputDir)).Next(true))}
 		case m.config.Preset != "":
 			groups = []*huh.Group{huh.NewGroup(huh.NewConfirm().Title("Use the preset’s pinned datasets?").
 				Description(m.requirements()).Affirmative("Keep pins").Negative("Customize").Value(&m.usePresetDatasets))}
@@ -85,7 +89,7 @@ func (m *initWizard) enter(stage wizardStage) tea.Cmd {
 			return wizardPath(path)
 		}))}
 	case wizardConfirm:
-		groups = []*huh.Group{huh.NewGroup(huh.NewConfirm().Title("Replace " + terminalText(m.filename) + "?").
+		groups = []*huh.Group{huh.NewGroup(huh.NewConfirm().Title("Replace " + tui.Text(m.filename) + "?").
 			Affirmative("Replace").Negative("Go back").Value(&m.force))}
 	}
 	m.form = huh.NewForm(groups...).WithWidth(m.formWidth()).WithHeight(max(4, m.height-6))
@@ -94,50 +98,50 @@ func (m *initWizard) enter(stage wizardStage) tea.Cmd {
 
 func (m *initWizard) datasetGroups() []*huh.Group {
 	var groups []*huh.Group
-	for _, role := range configDatasetRoles {
-		pin := m.pins[role.filename]
+	for _, role := range synthesis.DatasetRoles() {
+		pin := m.pins[role.Filename]
 		options := []huh.Option[string]{huh.NewOption("Enter a path or URL", "path")}
 		switch {
 		case pin.Key != "":
-			options = append([]huh.Option[string]{huh.NewOption("Preset · "+m.pinLabel(pin.datasetID), "")}, options...)
-		case role.name == "dissociation":
+			options = append([]huh.Option[string]{huh.NewOption("Preset · "+m.pinLabel(pin.ID), "")}, options...)
+		case role.Name == "dissociation":
 			options = append([]huh.Option[string]{huh.NewOption("PFANT fallback with explicit abundances", "")}, options...)
 		}
 		for _, row := range m.catalog.Items {
-			if datasetFitsRole(role.name, row.Key) && row.Problem == "" {
-				options = append(options, huh.NewOption(wizardDatasetLabel(row), row.datasetID.String()))
+			if synthesis.DatasetFitsRole(role.Name, row.Key) && row.Problem == "" {
+				options = append(options, huh.NewOption(wizardDatasetLabel(row), row.ID.String()))
 			}
 		}
-		choice, path := m.choices[role.name], m.paths[role.name]
+		choice, path := m.choices[role.Name], m.paths[role.Name]
 		if *choice == "" && options[0].Value != "" {
 			*choice = options[0].Value
 		}
-		groups = append(groups, huh.NewGroup(huh.NewSelect[string]().Title(role.label).
+		groups = append(groups, huh.NewGroup(huh.NewSelect[string]().Title(role.Label).
 			Description("Select a version or provide your own file. Press / to filter.").
 			Options(options...).Height(7).Value(choice)),
-			huh.NewGroup(huh.NewInput().Title(role.label+" path or URL").Value(path).Validate(wizardPath)).
+			huh.NewGroup(huh.NewInput().Title(role.Label+" path or URL").Value(path).Validate(wizardPath)).
 				WithHideFunc(func() bool { return *choice != "path" }))
 	}
 	return groups
 }
 
 func (m *initWizard) numberField(name string) *huh.Input {
-	var settings scientificSettings
-	for _, number := range settings.numbers() {
-		if number.key != name {
+	var settings synthesis.Settings
+	for _, number := range settings.Numbers() {
+		if number.Key != name {
 			continue
 		}
 		label := "Optional."
-		if number.required {
+		if number.Required {
 			label = "Required."
 		}
-		return huh.NewInput().Title(number.help).Description(label).Value(m.numbers[name]).Validate(func(text string) error {
-			value, err := parseWizardNumber(text, number.required)
+		return huh.NewInput().Title(number.Help).Description(label).Value(m.numbers[name]).Validate(func(text string) error {
+			value, err := parseWizardNumber(text, number.Required)
 			if err != nil {
 				return err
 			}
-			*number.value = value
-			return settings.validate(false)
+			*number.Value = value
+			return settings.Validate(false)
 		})
 	}
 	return huh.NewInput().Title(name).Value(m.numbers[name])
@@ -158,46 +162,46 @@ func validateWizardVelocities(text string) error {
 	if len(values) == 0 {
 		return errors.New("enter at least one velocity")
 	}
-	return (scientificSettings{Microturbulence: values}).validate(false)
+	return (synthesis.Settings{Microturbulence: values}).Validate(false)
 }
 
-func wizardDatasetLabel(row datasetInfo) string {
+func wizardDatasetLabel(row datasets.Info) string {
 	status := string(row.Status)
-	if row.Range && row.Remote && row.Status != datasetCached {
+	if row.Range && row.Remote && row.Status != datasets.Cached {
 		status += ", range access"
 	}
-	return terminalText(row.datasetID.String()) + " · " + status
+	return tui.Text(row.ID.String()) + " · " + status
 }
 
-func (m *initWizard) pinLabel(id datasetID) string {
+func (m *initWizard) pinLabel(id datasets.ID) string {
 	for _, row := range m.catalog.Items {
-		if row.datasetID == id {
+		if row.ID == id {
 			return wizardDatasetLabel(row)
 		}
 	}
-	return terminalText(id.String()) + " · cache status unknown"
+	return tui.Text(id.String()) + " · cache status unknown"
 }
 
 func (m *initWizard) requirements() string {
 	if m.config.InputDir != "" {
-		return "PFANT datasets in " + terminalText(m.config.InputDir)
+		return "PFANT datasets in " + tui.Text(m.config.InputDir)
 	}
 	var lines []string
-	for _, role := range configDatasetRoles {
+	for _, role := range synthesis.DatasetRoles() {
 		if !m.usePresetDatasets {
-			switch value := *m.choices[role.name]; value {
+			switch value := *m.choices[role.Name]; value {
 			case "path":
-				lines = append(lines, role.label+" · "+terminalText(*m.paths[role.name]))
+				lines = append(lines, role.Label+" · "+tui.Text(*m.paths[role.Name]))
 				continue
 			case "":
 			default:
-				id, _ := parseDatasetSelector(value, "")
+				id, _ := datasets.ParseSelector(value, "")
 				lines = append(lines, m.pinLabel(id))
 				continue
 			}
 		}
-		if pin := m.pins[role.filename]; pin.Key != "" {
-			lines = append(lines, m.pinLabel(pin.datasetID))
+		if pin := m.pins[role.Filename]; pin.Key != "" {
+			lines = append(lines, m.pinLabel(pin.ID))
 		}
 	}
 	return fmt.Sprintf("Dataset requirements\n%s", strings.Join(lines, "\n"))

@@ -10,35 +10,40 @@ import (
 	"net/http"
 
 	"github.com/spf13/cobra"
+
+	"github.com/mssr87/synsp/internal/datasets"
+	"github.com/mssr87/synsp/internal/experiment"
+	"github.com/mssr87/synsp/internal/synthesis"
+	"github.com/mssr87/synsp/internal/tui/configwizard"
 )
 
 type initTerminal struct {
 	interactive func(io.Reader, io.Writer) bool
-	start       func(context.Context, configInitializer, initSelection, string, io.Reader, io.Writer) error
+	start       func(context.Context, experiment.Initializer, experiment.Selection, string, io.Reader, io.Writer) error
 }
 
 func initCommand(client *http.Client, cacheDir *string) *cobra.Command {
-	return createInitCommand(client, cacheDir, initTerminal{isDatasetTerminal, runInitWizard})
+	return createInitCommand(client, cacheDir, initTerminal{isInteractiveTerminal, runInitWizard})
 }
 
 func createInitCommand(client *http.Client, cacheDir *string, terminal initTerminal) *cobra.Command {
-	var selection initSelection
+	var selection experiment.Selection
 	var out string
 	var interactive, force bool
 	cmd := &cobra.Command{
 		Use: "init", Short: "Generate an editable YAML synthesis configuration", Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			in, stdout := cmd.InOrStdin(), cmd.OutOrStdout()
-			if selection.preset != "" && selection.inputDir != "" {
+			if selection.Preset != "" && selection.InputDir != "" {
 				return errors.New("choose either --preset or --input-dir")
 			}
-			if cmd.Flags().Changed("version") && (selection.preset == "" || selection.version == "" || selection.version == "latest") {
+			if cmd.Flags().Changed("version") && (selection.Preset == "" || selection.Version == "" || selection.Version == "latest") {
 				return errors.New("--version requires a preset and an exact version")
 			}
-			if (cmd.Flags().Changed("preset") && selection.preset == "") || (cmd.Flags().Changed("input-dir") && selection.inputDir == "") {
+			if (cmd.Flags().Changed("preset") && selection.Preset == "") || (cmd.Flags().Changed("input-dir") && selection.InputDir == "") {
 				return errors.New("--preset and --input-dir require a value when provided")
 			}
-			service := configInitializer{datasetManager{client: client, dir: *cacheDir}}
+			service := experiment.Initializer{Datasets: datasets.Manager{Client: client, CacheDir: *cacheDir}}
 			bare := true
 			for _, name := range []string{"preset", "version", "input-dir", "out", "interactive", "force"} {
 				bare = bare && !cmd.Flags().Changed(name)
@@ -56,19 +61,19 @@ func createInitCommand(client *http.Client, cacheDir *string, terminal initTermi
 				return errors.New("use --out FILE or --out - for non-interactive initialization")
 			}
 			if out != "-" {
-				if err := initDestinationAvailable(out, force); err != nil {
+				if err := experiment.DestinationAvailable(out, force); err != nil {
 					return err
 				}
 			}
-			config, _, err := service.prepare(cmd.Context(), selection, datasetCatalog{})
+			config, _, err := service.Prepare(cmd.Context(), selection, datasets.Catalog{})
 			if err != nil {
 				return err
 			}
-			data, err := renderInitializedConfig(config, out, selection.preset == "" && selection.inputDir == "")
+			data, err := experiment.Render(config, out, selection.Preset == "" && selection.InputDir == "")
 			if err != nil {
 				return err
 			}
-			if err := writeInitializedConfig(cmd.Context(), stdout, out, data, force); err != nil {
+			if err := experiment.Write(cmd.Context(), stdout, out, data, force); err != nil {
 				return err
 			}
 			if out != "-" {
@@ -78,11 +83,23 @@ func createInitCommand(client *http.Client, cacheDir *string, terminal initTermi
 		},
 	}
 	flags := cmd.Flags()
-	flags.StringVar(&selection.preset, "preset", "", "Use the settings and dataset pins from a published preset")
-	flags.StringVar(&selection.version, "version", defaultPresetVersion, "Exact preset version")
-	flags.StringVarP(&selection.inputDir, "input-dir", "i", "", "Import settings from a PFANT input directory")
+	flags.StringVar(&selection.Preset, "preset", "", "Use the settings and dataset pins from a published preset")
+	flags.StringVar(&selection.Version, "version", synthesis.DefaultPresetVersion, "Exact preset version")
+	flags.StringVarP(&selection.InputDir, "input-dir", "i", "", "Import settings from a PFANT input directory")
 	flags.StringVarP(&out, "out", "o", "", "Output YAML file, or - for stdout")
 	flags.BoolVar(&interactive, "interactive", false, "Open the configuration wizard")
 	flags.BoolVar(&force, "force", false, "Replace an existing regular file in non-interactive mode")
 	return cmd
+}
+
+func runInitWizard(ctx context.Context, service experiment.Initializer, selection experiment.Selection, out string, in io.Reader, stdout io.Writer) error {
+	result, err := configwizard.Run(ctx, service, selection, out, in, stdout)
+	if err != nil || result.Destination == "" {
+		return err
+	}
+	if err := experiment.Write(ctx, stdout, result.Destination, result.YAML, result.Overwrite); err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(stdout, "Wrote %s\n", result.Destination)
+	return err
 }

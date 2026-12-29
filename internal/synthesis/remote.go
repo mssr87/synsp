@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-package cli
+package synthesis
 
 import (
 	"context"
@@ -9,31 +9,13 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"regexp"
 	"strings"
 
 	"github.com/mssr87/gofant/httpio"
 	"github.com/mssr87/gofant/pfantio"
+
+	"github.com/mssr87/synsp/internal/inputio"
 )
-
-func isHTTP(address string) bool {
-	scheme, _, ok := strings.Cut(address, "://")
-	return ok && (strings.EqualFold(scheme, "http") || strings.EqualFold(scheme, "https"))
-}
-
-func publicURL(address string) string {
-	parsed, err := url.Parse(address)
-	if err != nil {
-		return ""
-	}
-	parsed.User = nil
-	parsed.RawQuery, parsed.Fragment, parsed.RawFragment = "", "", ""
-	parsed.ForceQuery = false
-	return parsed.String()
-}
-
-// HTTP and catalog errors may include signed absolute or relative URLs.
-var diagnosticURL = regexp.MustCompile(`(?i)https?://[^\s"'<>]+|[^\s"'()<>]+\?[^\s"'()<>]*`)
 
 func openGridRanges(ctx context.Context, client *http.Client, address string) (*httpio.RangeReader, error) {
 	ranges, err := httpio.OpenRange(ctx, client, address)
@@ -43,12 +25,12 @@ func openGridRanges(ctx context.Context, client *http.Client, address string) (*
 	return ranges, nil
 }
 
-func openHTTPGrid(ctx context.Context, client *http.Client, address, index string, files map[string]inputRecord) (*pfantio.MOOGrid, error) {
+func openHTTPGrid(ctx context.Context, client *http.Client, address, index string, files map[string]InputRecord) (*pfantio.MOOGrid, error) {
 	ranges, err := openGridRanges(ctx, client, address)
 	if err != nil {
 		return nil, err
 	}
-	files["grid.moo"] = inputRecord{URL: address, SizeBytes: ranges.Size(), ETag: ranges.ETag(), Override: true}
+	files["grid.moo"] = InputRecord{URL: address, SizeBytes: ranges.Size(), ETag: ranges.ETag(), Override: true}
 	if index != "" {
 		grid, indexRecord, err := readIndexedGrid(ctx, client, ranges, index)
 		if err != nil {
@@ -68,12 +50,12 @@ func readRemoteGrid(ranges *httpio.RangeReader) (*pfantio.MOOGrid, error) {
 	return grid, nil
 }
 
-func readIndexedGrid(ctx context.Context, client *http.Client, ranges *httpio.RangeReader, address string) (*pfantio.MOOGrid, inputRecord, error) {
+func readIndexedGrid(ctx context.Context, client *http.Client, ranges *httpio.RangeReader, address string) (*pfantio.MOOGrid, InputRecord, error) {
 	var body io.ReadCloser
-	var record inputRecord
-	if isHTTP(address) {
+	var record InputRecord
+	if inputio.IsHTTP(address) {
 		var err error
-		body, record, err = openHTTPInput(ctx, client, address)
+		body, record, err = openRemoteInput(ctx, client, address)
 		if err != nil {
 			return nil, record, err
 		}
@@ -96,7 +78,7 @@ func readIndexedGrid(ctx context.Context, client *http.Client, ranges *httpio.Ra
 	record.Override = true
 	var counter byteCounter
 	digest := sha256.New()
-	index := io.TeeReader(contextReader{ctx, body}, io.MultiWriter(digest, &counter))
+	index := io.TeeReader(inputio.ContextReader{Context: ctx, Reader: body}, io.MultiWriter(digest, &counter))
 	grid, err := pfantio.ReadMOOGridWithIndex(ranges, ranges.Size(), ranges.ETag(), index)
 	if err != nil {
 		return nil, record, err
@@ -113,28 +95,8 @@ func (n *byteCounter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-func openHTTPInput(ctx context.Context, client *http.Client, address string) (io.ReadCloser, inputRecord, error) {
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, address, nil)
-	if err != nil {
-		return nil, inputRecord{}, err
-	}
-	response, err := client.Do(request)
-	if err != nil {
-		return nil, inputRecord{}, err
-	}
-	if response.StatusCode != http.StatusOK {
-		response.Body.Close()
-		return nil, inputRecord{}, fmt.Errorf("GET %s: HTTP status %d", publicURL(address), response.StatusCode)
-	}
-	record := inputRecord{URL: address, ETag: response.Header.Get("ETag")}
-	if response.Request != nil && response.Request.URL.String() != address {
-		record.ResolvedURL = response.Request.URL.String()
-	}
-	return response.Body, record, nil
-}
-
-func readHTTPInput(ctx context.Context, client *http.Client, address string) ([]byte, inputRecord, error) {
-	body, record, err := openHTTPInput(ctx, client, address)
+func readHTTPInput(ctx context.Context, client *http.Client, address string) ([]byte, InputRecord, error) {
+	body, record, err := openRemoteInput(ctx, client, address)
 	if err != nil {
 		return nil, record, err
 	}
@@ -143,18 +105,23 @@ func readHTTPInput(ctx context.Context, client *http.Client, address string) ([]
 	return data, record, err
 }
 
-func readHTTPListEntry(ctx context.Context, client *http.Client, list inputRecord, name string) ([]byte, inputRecord, error) {
+func readHTTPListEntry(ctx context.Context, client *http.Client, list InputRecord, name string) ([]byte, InputRecord, error) {
 	address := list.URL
 	if list.ResolvedURL != "" {
 		address = list.ResolvedURL
 	}
 	base, err := url.Parse(address)
 	if err != nil {
-		return nil, inputRecord{}, err
+		return nil, InputRecord{}, err
 	}
 	ref, err := url.Parse(name)
 	if err != nil || ref.IsAbs() || ref.Host != "" || ref.Path == "" || strings.HasPrefix(ref.Path, "/") {
-		return nil, inputRecord{}, fmt.Errorf("expected a relative molecular catalog path, got %q", name)
+		return nil, InputRecord{}, fmt.Errorf("expected a relative molecular catalog path, got %q", name)
 	}
 	return readHTTPInput(ctx, client, base.ResolveReference(ref).String())
+}
+
+func openRemoteInput(ctx context.Context, client *http.Client, address string) (io.ReadCloser, InputRecord, error) {
+	body, remote, err := inputio.OpenHTTP(ctx, client, address)
+	return body, InputRecord{URL: remote.URL, ResolvedURL: remote.ResolvedURL, ETag: remote.ETag}, err
 }

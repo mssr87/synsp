@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-package cli
+package synthesis
 
 import (
 	"context"
@@ -15,9 +15,11 @@ import (
 	"strconv"
 
 	"github.com/mssr87/gofant"
+
+	"github.com/mssr87/synsp/internal/inputio"
 )
 
-type settingsRecord struct {
+type SettingsRecord struct {
 	EffectiveTemperatureK float64   `json:"effective_temperature_k"`
 	LogGravityCGS         float64   `json:"log_gravity_cgs"`
 	AtmosphereFeHDex      float64   `json:"atmosphere_fe_h_dex"`
@@ -33,7 +35,7 @@ type settingsRecord struct {
 	AllowGridEndpoint     bool      `json:"allow_grid_endpoint"`
 }
 
-type outputRecord struct {
+type OutputRecord struct {
 	Geometry       string   `json:"geometry"`
 	DiskPositionMu *float64 `json:"disk_position_mu,omitempty"`
 	AbsoluteUnit   string   `json:"absolute_unit"`
@@ -47,24 +49,24 @@ type outputRecord struct {
 	Samples        int      `json:"samples"`
 }
 
-type runRecord struct {
+type RunRecord struct {
 	SchemaVersion int            `json:"schema_version"`
 	SynSPVersion  string         `json:"synsp_version"`
 	SynSPRevision string         `json:"synsp_revision,omitempty"`
 	SynSPModified bool           `json:"synsp_modified"`
 	GoFANTVersion string         `json:"gofant_version"`
-	Inputs        sourceRecord   `json:"inputs"`
-	Settings      settingsRecord `json:"settings"`
+	Inputs        SourceRecord   `json:"inputs"`
+	Settings      SettingsRecord `json:"settings"`
 	ModelIndices  [8]int         `json:"model_indices_zero_based"`
 	OutsideGrid   bool           `json:"outside_grid"`
-	Spectrum      outputRecord   `json:"spectrum"`
+	Spectrum      OutputRecord   `json:"spectrum"`
 	Warnings      []string       `json:"warnings"`
 }
 
-func writeBundle(ctx context.Context, out string, source sourceRecord, options gofant.RunOptions, result gofant.Result, warnings []string) error {
+func writeBundle(ctx context.Context, out string, source SourceRecord, options gofant.RunOptions, result gofant.Result, warnings []string) error {
 	wavelengths, flux, continuum, normalized := result.Spectrum.WavelengthsAngstrom, result.Spectrum.Flux, result.Spectrum.Continuum, result.Spectrum.Normalized
 	densityUnit := "Hz"
-	output := outputRecord{
+	output := OutputRecord{
 		WavelengthUnit: "angstrom",
 		NormalizedUnit: "1", Geometry: "disk_integrated_flux", Processing: "raw",
 		StepAngstrom: options.Span.StepAngstrom,
@@ -92,10 +94,10 @@ func writeBundle(ctx context.Context, out string, source sourceRecord, options g
 	}
 	output.Samples = n
 	output.FirstAngstrom, output.LastAngstrom = wavelengths[0], wavelengths[n-1]
-	record := runRecord{
+	record := RunRecord{
 		SchemaVersion: 1, Inputs: source, Spectrum: output, Warnings: warnings,
 		ModelIndices: result.Selection.Indices, OutsideGrid: result.Selection.Outside,
-		Settings: settingsRecord{
+		Settings: SettingsRecord{
 			EffectiveTemperatureK: options.Target.TemperatureK,
 			LogGravityCGS:         options.Target.LogGravityCGS,
 			AtmosphereFeHDex:      options.Target.FeH,
@@ -146,8 +148,8 @@ func writeBundle(ctx context.Context, out string, source sourceRecord, options g
 		return fmt.Errorf("write spectrum.csv: %w", err)
 	}
 	for name, file := range record.Inputs.Files {
-		file.URL = publicURL(file.URL)
-		file.ResolvedURL = publicURL(file.ResolvedURL)
+		file.URL = inputio.PublicURL(file.URL)
+		file.ResolvedURL = inputio.PublicURL(file.ResolvedURL)
 		record.Inputs.Files[name] = file
 	}
 	data, err := json.MarshalIndent(record, "", "  ")

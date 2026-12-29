@@ -226,3 +226,5 @@ In schema version 1, `sha256` records the computed digest of a fully read file. 
 The tests exercise synthesis with small, synthetic PFANT inputs and in-process HTTP responses.
 
 SynSP is distributed under the GNU GPL. Consult GoFANT’s [dataset provenance and upstream attribution](https://github.com/mssr87/gofant/blob/v0.1.0/docs/datasets.md) for the individual datasets.
+
+For package ownership and dependency boundaries, see [SynSP internals](architecture.md).

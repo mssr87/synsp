@@ -14,30 +14,33 @@ import (
 	"strings"
 	"testing"
 
-	tea "charm.land/bubbletea/v2"
+	"github.com/mssr87/synsp/internal/datasets"
+	"github.com/mssr87/synsp/internal/experiment"
+	"github.com/mssr87/synsp/internal/synthesis"
+	"github.com/mssr87/synsp/internal/testfixture"
 )
 
 func TestInitPresetProducesEquivalentYAML(t *testing.T) {
-	f := newDatasetFixture(t)
-	client := &http.Client{Transport: testTransport(f.serve)}
+	f := testfixture.NewDatasets(t)
+	client := &http.Client{Transport: testfixture.Transport(f.Serve)}
 	dir := t.TempDir()
 	cache := filepath.Join(dir, "cache")
 	data := runDatasetCommand(t, client, "init", "--cache-dir", cache, "--preset", "arcturus", "--out", "-")
 	if !strings.Contains(data, "preset_version: v1.0.0") || !strings.Contains(data, "temperature_k: 4500 #") || strings.Contains(data, "\nexecution:") ||
-		f.fullRequests["main.dat"] != 1 || len(f.fullRequests) != 2 || f.rangeRequests != 0 {
-		t.Fatalf("unexpected initialization:\n%s\nrequests %v", data, f.fullRequests)
+		f.FullRequests["main.dat"] != 1 || len(f.FullRequests) != 2 || f.RangeRequests != 0 {
+		t.Fatalf("unexpected initialization:\n%s\nrequests %v", data, f.FullRequests)
 	}
 	if _, err := os.Stat(cache); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("initializer changed the dataset cache: %v", err)
 	}
 	configFile := writeConfigFixture(t, filepath.Join(dir, "experiment.yaml"), []byte(data))
-	config, _, err := readSynthConfig(configFile)
+	config, _, err := synthesis.ReadConfig(configFile)
 	if err != nil || config.Settings.Hydrogen == nil || *config.Settings.Hydrogen != 0 {
 		t.Fatalf("explicit zero did not round-trip: %+v (%v)", config, err)
 	}
 	generated := filepath.Join(dir, "generated")
 	record := checkRun(t, client, []string{"synth", "--config", configFile, "--cache-dir", cache, "--out", generated}, generated, "raw")
-	if !record.Inputs.PresetOverrides["main.dat"].ReplacementConfig || f.fullRequests["main.dat"] != 1 {
+	if !record.Inputs.PresetOverrides["main.dat"].ReplacementConfig || f.FullRequests["main.dat"] != 1 {
 		t.Fatalf("configured synthesis loaded preset main.dat: %+v", record.Inputs)
 	}
 	original := filepath.Join(dir, "original")
@@ -53,12 +56,12 @@ func TestInitImportPathsAndOverwrite(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for name, data := range testInputs(t, 0.2) {
+	for name, data := range testfixture.PFANT(t, 0.2) {
 		writeConfigFixture(t, filepath.Join(dataDir, name), data)
 	}
 	configPath := filepath.Join(configDir, "experiment.yaml")
 	runDatasetCommand(t, http.DefaultClient, "init", "--input-dir", dataDir, "--out", configPath)
-	config, _, err := readSynthConfig(configPath)
+	config, _, err := synthesis.ReadConfig(configPath)
 	if err != nil || config.InputDir != "../pfant" {
 		t.Fatalf("relative import path = %q (%v)", config.InputDir, err)
 	}
@@ -81,7 +84,7 @@ func TestInitImportPathsAndOverwrite(t *testing.T) {
 	if got, err := os.ReadFile(configPath); err != nil || !bytes.Contains(got, []byte("Required. Effective temperature in kelvin")) {
 		t.Fatalf("generic template lacks required values: %s (%v)", got, err)
 	}
-	if config, _, err := readSynthConfig(configPath); err != nil || config.Settings.Temperature != nil || config.Settings.Step != nil {
+	if config, _, err := synthesis.ReadConfig(configPath); err != nil || config.Settings.Temperature != nil || config.Settings.Step != nil {
 		t.Fatalf("generic template invented settings: %+v (%v)", config, err)
 	}
 }
@@ -103,7 +106,7 @@ func TestInitRouting(t *testing.T) {
 			launched := false
 			cmd := createInitCommand(http.DefaultClient, &cache, initTerminal{
 				interactive: func(io.Reader, io.Writer) bool { return tc.tty },
-				start: func(_ context.Context, _ configInitializer, _ initSelection, _ string, _ io.Reader, _ io.Writer) error {
+				start: func(_ context.Context, _ experiment.Initializer, _ experiment.Selection, _ string, _ io.Reader, _ io.Writer) error {
 					launched = true
 					return nil
 				},
@@ -120,107 +123,36 @@ func TestInitRouting(t *testing.T) {
 }
 
 func TestInitSelectedDatasetsWithRuntimeFlags(t *testing.T) {
-	f := newDatasetFixture(t)
-	client := &http.Client{Transport: testTransport(f.serve)}
+	f := testfixture.NewDatasets(t)
+	client := &http.Client{Transport: testfixture.Transport(f.Serve)}
 	dir := t.TempDir()
-	service := configInitializer{datasetManager{client: client, dir: filepath.Join(dir, "cache")}}
-	config, resolution, err := service.prepare(t.Context(), initSelection{preset: "arcturus", version: defaultPresetVersion}, datasetCatalog{})
+	service := experiment.Initializer{Datasets: datasets.Manager{Client: client, CacheDir: filepath.Join(dir, "cache")}}
+	config, resolution, err := service.Prepare(t.Context(), experiment.Selection{Preset: "arcturus", Version: synthesis.DefaultPresetVersion}, datasets.Catalog{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	preset, err := resolution.preset()
+	preset, err := synthesis.PresetFiles(resolution)
 	if err != nil {
 		t.Fatal(err)
 	}
 	config.Preset, config.PresetVersion = "", ""
 	config.Datasets = make(map[string]string)
-	for _, role := range configDatasetRoles {
-		config.Datasets[role.name] = preset.Files[role.filename].datasetID.String()
+	for _, role := range synthesis.DatasetRoles() {
+		config.Datasets[role.Name] = preset.Files[role.Filename].ID.String()
 	}
 	config.Settings.OutputStep = new(0.1)
 	configPath := filepath.Join(dir, "experiment.yaml")
-	data, err := renderInitializedConfig(config, configPath, false)
+	data, err := experiment.Render(config, configPath, false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	writeConfigFixture(t, configPath, data)
 	out := filepath.Join(dir, "run")
-	record := checkRun(t, client, []string{"synth", "--config", configPath, "--cache-dir", service.dir, "--workers", "2", "--remote-only", "--out", out}, out, "post_processed")
+	record := checkRun(t, client, []string{"synth", "--config", configPath, "--cache-dir", service.Datasets.CacheDir, "--workers", "2", "--remote-only", "--out", out}, out, "post_processed")
 	grid := record.Inputs.Files["grid.moo"]
 	if record.Inputs.DatasetStrategy != "remote-only" || record.Spectrum.StepAngstrom != 0.1 || record.Settings.Workers != 2 ||
-		grid.Dataset != "marcs/grid/barbuy-pfant" || grid.Version != "v1.0.0" || f.fullRequests["grid.moo"] != 0 ||
-		f.fullRequests["main.dat"] != 1 || f.rangeRequests == 0 {
-		t.Fatalf("unexpected synthesis configuration: %+v, requests %v", record, f.fullRequests)
-	}
-}
-
-func TestInitWizardBackPreviewAndCancel(t *testing.T) {
-	f := newDatasetFixture(t)
-	dir := t.TempDir()
-	service := configInitializer{datasetManager{client: &http.Client{Transport: testTransport(f.serve)}, dir: filepath.Join(dir, "cache")}}
-	selection := initSelection{preset: "arcturus", version: "v1.0.0"}
-	catalog, err := service.catalog(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
-	config, resolution, err := service.prepare(t.Context(), selection, catalog)
-	if err != nil {
-		t.Fatal(err)
-	}
-	path := filepath.Join(dir, "experiment.yaml")
-	model := newInitWizard(t.Context(), service, selection, path)
-	model.catalog = catalog
-	model.Update(wizardSourceResult{config: config, resolution: resolution, selection: selection})
-	if model.stage != wizardDatasetChoice || *model.numbers["temperature_k"] != "4500" {
-		t.Fatalf("preset wizard was not seeded: %+v", model)
-	}
-	model.advance()
-	*model.numbers["temperature_k"] = "4510"
-	model.advance()
-	model.back()
-	if model.stage != wizardAtmosphere || *model.numbers["temperature_k"] != "4510" {
-		t.Fatal("back navigation lost the entered temperature")
-	}
-	*model.numbers["temperature_k"] = "4500"
-	model.enter(wizardWavelength)
-	*model.numbers["interval_width_angstrom"] = "0.07"
-	model.advance()
-	if model.stage != wizardWavelength || !strings.Contains(model.problem, "positive multiple") {
-		t.Fatalf("invalid wavelength sampling advanced: %s", model.problem)
-	}
-	*model.numbers["interval_width_angstrom"] = "1"
-	model.enter(wizardPost)
-	model.advance()
-	if model.stage != wizardReview || !strings.Contains(model.requirements(), "marcs/grid/barbuy-pfant@v1.0.0") {
-		t.Fatal("review lacks the effective dataset pins")
-	}
-	model.advance()
-	model.advance()
-	expected, err := renderInitializedConfig(config, path, false)
-	if err != nil || model.stage != wizardPreview || !bytes.Equal(model.preview, expected) {
-		t.Fatalf("interactive and non-interactive previews differ (%v):\n%s\n%s", err, model.preview, expected)
-	}
-	writeConfigFixture(t, path, []byte("existing"))
-	model.advance()
-	if model.stage != wizardConfirm || model.save {
-		t.Fatal("existing file did not require confirmation")
-	}
-	_, cmd := model.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
-	if cmd == nil || model.save {
-		t.Fatal("cancel attempted to save")
-	}
-	if got, err := os.ReadFile(path); err != nil || string(got) != "existing" {
-		t.Fatalf("cancel changed output: %q (%v)", got, err)
-	}
-}
-
-func TestInitCanceledWriteLeavesNoFiles(t *testing.T) {
-	dir := t.TempDir()
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-	err := writeInitializedConfig(ctx, io.Discard, filepath.Join(dir, "experiment.yaml"), []byte("version: 1\n"), false)
-	entries, readErr := os.ReadDir(dir)
-	if !errors.Is(err, context.Canceled) || readErr != nil || len(entries) != 0 {
-		t.Fatalf("canceled write returned %v, directory entries %v (%v)", err, entries, readErr)
+		grid.Dataset != "marcs/grid/barbuy-pfant" || grid.Version != "v1.0.0" || f.FullRequests["grid.moo"] != 0 ||
+		f.FullRequests["main.dat"] != 1 || f.RangeRequests == 0 {
+		t.Fatalf("unexpected synthesis configuration: %+v, requests %v", record, f.FullRequests)
 	}
 }

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-package cli
+package configwizard
 
 import (
 	"context"
@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -18,6 +19,12 @@ import (
 	"charm.land/huh/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
+
+	"github.com/mssr87/synsp/internal/datasets"
+	"github.com/mssr87/synsp/internal/experiment"
+	"github.com/mssr87/synsp/internal/inputio"
+	"github.com/mssr87/synsp/internal/synthesis"
+	"github.com/mssr87/synsp/internal/tui"
 )
 
 type wizardStage int
@@ -43,35 +50,35 @@ var wizardTitles = [...]string{
 }
 
 type wizardCatalogResult struct {
-	catalog datasetCatalog
+	catalog datasets.Catalog
 	err     error
 }
 
 type wizardSourceResult struct {
-	config     synthConfig
-	resolution datasetResolution
-	selection  initSelection
+	config     synthesis.Config
+	resolution datasets.Resolution
+	selection  experiment.Selection
 	err        error
 }
 
 type initWizard struct {
 	ctx                  context.Context
-	service              configInitializer
+	service              Service
 	stage                wizardStage
 	form                 *huh.Form
 	viewport             viewport.Model
 	spinner              spinner.Model
 	width, height        int
-	catalog              datasetCatalog
+	catalog              datasets.Catalog
 	catalogReady         bool
-	requested, loaded    initSelection
+	requested, loaded    experiment.Selection
 	loading              bool
 	waiting              bool
 	kind, example, input string
 	usePresetDatasets    bool
 	advanced, endpoint   bool
-	config               synthConfig
-	pins                 map[string]resolvedArtifact
+	config               synthesis.Config
+	pins                 map[string]datasets.ResolvedArtifact
 	choices, paths       map[string]*string
 	numbers              map[string]*string
 	velocities, depths   string
@@ -81,25 +88,32 @@ type initWizard struct {
 	force, save          bool
 }
 
-func runInitWizard(ctx context.Context, service configInitializer, selection initSelection, out string, in io.Reader, stdout io.Writer) error {
+type Result struct {
+	Destination string
+	YAML        []byte
+	Overwrite   bool
+}
+
+type Service interface {
+	Catalog(context.Context) (datasets.Catalog, error)
+	Prepare(context.Context, experiment.Selection, datasets.Catalog) (synthesis.Config, datasets.Resolution, error)
+}
+
+func Run(ctx context.Context, service Service, selection experiment.Selection, out string, in io.Reader, stdout io.Writer) (Result, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	model := newInitWizard(ctx, service, selection, out)
 	program := tea.NewProgram(model, tea.WithInput(in), tea.WithOutput(stdout), tea.WithContext(ctx))
 	if _, err := program.Run(); err != nil {
-		return err
+		return Result{}, err
 	}
 	if !model.save {
-		return nil
+		return Result{}, nil
 	}
-	if err := writeInitializedConfig(ctx, stdout, model.filename, model.preview, model.force); err != nil {
-		return err
-	}
-	_, err := fmt.Fprintf(stdout, "Wrote %s\n", model.filename)
-	return err
+	return Result{Destination: model.filename, YAML: model.preview, Overwrite: model.force}, nil
 }
 
-func newInitWizard(ctx context.Context, service configInitializer, selection initSelection, out string) *initWizard {
+func newInitWizard(ctx context.Context, service Service, selection experiment.Selection, out string) *initWizard {
 	if out == "" {
 		out = "experiment.yaml"
 	}
@@ -112,28 +126,28 @@ func newInitWizard(ctx context.Context, service configInitializer, selection ini
 func (m *initWizard) Init() tea.Cmd {
 	service, ctx := m.service, m.ctx
 	catalog := func() tea.Msg {
-		data, err := service.catalog(ctx)
+		data, err := service.Catalog(ctx)
 		return wizardCatalogResult{data, err}
 	}
-	if m.requested.preset != "" {
+	if m.requested.Preset != "" {
 		m.waiting = true
 		return tea.Batch(catalog, m.spinner.Tick)
 	}
-	if m.requested.inputDir != "" {
-		m.kind, m.input = "import", m.requested.inputDir
+	if m.requested.InputDir != "" {
+		m.kind, m.input = "import", m.requested.InputDir
 		return tea.Batch(catalog, m.loadSource(m.requested))
 	}
 	return tea.Batch(catalog, m.enter(wizardStart))
 }
 
-func (m *initWizard) loadSource(selection initSelection) tea.Cmd {
+func (m *initWizard) loadSource(selection experiment.Selection) tea.Cmd {
 	if m.numbers != nil && m.loaded == selection {
 		return m.enter(wizardDatasetChoice)
 	}
 	m.loading, m.form = true, nil
 	ctx, service, catalog := m.ctx, m.service, m.catalog
 	return tea.Batch(m.spinner.Tick, func() tea.Msg {
-		config, resolution, err := service.prepare(ctx, selection, catalog)
+		config, resolution, err := service.Prepare(ctx, selection, catalog)
 		return wizardSourceResult{config, resolution, selection, err}
 	})
 }
@@ -150,8 +164,8 @@ func (m *initWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if m.stage == wizardDatasets {
 				return m, m.enter(wizardDatasets)
 			}
-			if m.requested.preset != "" {
-				m.example = "examples/" + strings.TrimPrefix(m.requested.preset, "examples/") + "@" + m.requested.version
+			if m.requested.Preset != "" {
+				m.example = "examples/" + strings.TrimPrefix(m.requested.Preset, "examples/") + "@" + m.requested.Version
 				return m, m.loadSource(m.requested)
 			}
 			return m, m.enter(wizardSource)
@@ -213,26 +227,26 @@ func (m *initWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 func (m *initWizard) acceptSource(result wizardSourceResult) {
 	m.config, m.loaded = result.config, result.selection
 	m.usePresetDatasets = m.config.Preset != "" || m.config.InputDir != ""
-	m.pins = make(map[string]resolvedArtifact)
+	m.pins = make(map[string]datasets.ResolvedArtifact)
 	if m.config.Preset != "" {
-		preset, err := result.resolution.preset()
+		preset, err := synthesis.PresetFiles(result.resolution)
 		if err == nil {
 			m.pins = preset.Files
 		}
 	}
 	m.numbers = make(map[string]*string)
-	for _, number := range result.config.Settings.numbers() {
+	for _, number := range result.config.Settings.Numbers() {
 		text := ""
-		if *number.value != nil {
-			text = formatWizardNumber(**number.value)
+		if *number.Value != nil {
+			text = formatWizardNumber(**number.Value)
 		}
-		m.numbers[number.key] = &text
+		m.numbers[number.Key] = &text
 	}
 	m.velocities, m.depths = formatWizardList(result.config.Settings.Microturbulence), formatWizardList(result.config.Settings.LogTau)
 	m.choices, m.paths = make(map[string]*string), make(map[string]*string)
-	for _, role := range configDatasetRoles {
+	for _, role := range synthesis.DatasetRoles() {
 		pin := ""
-		m.choices[role.name], m.paths[role.name] = &pin, new(string)
+		m.choices[role.Name], m.paths[role.Name] = &pin, new(string)
 	}
 	m.advanced, m.endpoint, m.problem = false, false, ""
 }
@@ -242,7 +256,7 @@ func (m *initWizard) advance() tea.Cmd {
 	switch m.stage {
 	case wizardStart:
 		if m.kind == "custom" {
-			return m.loadSource(initSelection{})
+			return m.loadSource(experiment.Selection{})
 		}
 		if m.kind == "preset" && !m.catalogReady {
 			m.waiting, m.form = true, nil
@@ -251,14 +265,14 @@ func (m *initWizard) advance() tea.Cmd {
 		return m.enter(wizardSource)
 	case wizardSource:
 		if m.kind == "import" {
-			return m.loadSource(initSelection{inputDir: strings.TrimSpace(m.input)})
+			return m.loadSource(experiment.Selection{InputDir: strings.TrimSpace(m.input)})
 		}
-		id, err := parseDatasetSelector(m.example, "")
+		id, err := datasets.ParseSelector(m.example, "")
 		if err != nil || id.Version == "" {
 			m.problem = "Select a published example and version, or go back to choose a custom or PFANT setup."
 			return m.enter(wizardSource)
 		}
-		return m.loadSource(initSelection{preset: strings.TrimPrefix(id.Key, "examples/"), version: id.Version})
+		return m.loadSource(experiment.Selection{Preset: strings.TrimPrefix(id.Key, "examples/"), Version: id.Version})
 	case wizardDatasetChoice:
 		if m.usePresetDatasets {
 			return m.enter(wizardAtmosphere)
@@ -275,14 +289,14 @@ func (m *initWizard) advance() tea.Cmd {
 		}
 		return m.enter(wizardAtmosphere)
 	case wizardWavelength:
-		var span scientificSettings
-		for _, number := range span.numbers() {
-			switch number.key {
+		var span synthesis.Settings
+		for _, number := range span.Numbers() {
+			switch number.Key {
 			case "wavelength_start_angstrom", "wavelength_end_angstrom", "wavelength_step_angstrom", "interval_width_angstrom":
-				*number.value, _ = parseWizardNumber(*m.numbers[number.key], true)
+				*number.Value, _ = parseWizardNumber(*m.numbers[number.Key], true)
 			}
 		}
-		if err := span.validate(false); err != nil {
+		if err := span.Validate(false); err != nil {
 			m.problem = err.Error()
 			return m.enter(wizardWavelength)
 		}
@@ -290,7 +304,7 @@ func (m *initWizard) advance() tea.Cmd {
 	case wizardPost:
 		config, err := m.buildConfig()
 		if err == nil {
-			_, err = renderInitializedConfig(config, m.filename, false)
+			_, err = experiment.Render(config, m.filename, false)
 		}
 		if err != nil {
 			m.problem = err.Error()
@@ -304,7 +318,7 @@ func (m *initWizard) advance() tea.Cmd {
 		if err == nil {
 			canonical, err := m.buildConfig()
 			if err == nil {
-				m.preview, err = renderInitializedConfig(canonical, path, false)
+				m.preview, err = experiment.Render(canonical, path, false)
 			}
 			if err == nil {
 				m.filename = path
@@ -316,7 +330,7 @@ func (m *initWizard) advance() tea.Cmd {
 		}
 		return m.enter(wizardFilename)
 	case wizardPreview:
-		err := initDestinationAvailable(m.filename, false)
+		err := experiment.DestinationAvailable(m.filename, false)
 		if errors.Is(err, fs.ErrExist) {
 			m.force = false
 			return m.enter(wizardConfirm)
@@ -357,51 +371,47 @@ func (m *initWizard) back() tea.Cmd {
 	return m.enter(m.stage - 1)
 }
 
-func (m *initWizard) datasetSelection() (synthConfig, error) {
+func (m *initWizard) datasetSelection() (synthesis.Config, error) {
 	config := m.config
 	config.Inputs, config.Datasets = make(map[string]string), make(map[string]string)
 	if !m.usePresetDatasets {
 		// Explicit files are normalized for either a filename or stdout.
-		for _, role := range configDatasetRoles {
-			switch value := *m.choices[role.name]; value {
+		for _, role := range synthesis.DatasetRoles() {
+			switch value := *m.choices[role.Name]; value {
 			case "":
 			case "path":
-				path := strings.TrimSpace(*m.paths[role.name])
+				path := strings.TrimSpace(*m.paths[role.Name])
 				if path == "" {
-					return config, fmt.Errorf("%s requires a path or URL", role.label)
+					return config, fmt.Errorf("%s requires a path or URL", role.Label)
 				}
-				if !isHTTP(path) {
+				if !inputio.IsHTTP(path) {
 					var err error
 					path, err = filepath.Abs(path)
 					if err != nil {
 						return config, err
 					}
 				}
-				config.Inputs[role.name] = path
+				config.Inputs[role.Name] = path
 			default:
-				config.Datasets[role.name] = value
+				config.Datasets[role.Name] = value
 			}
 		}
 	}
-	req := request{workers: 1, out: "results", overrides: make(map[string]string), version: defaultPresetVersion}
-	if err := req.applyConfig(config, ".", synthFileOptions, false); err != nil {
-		return config, err
-	}
-	return config, req.validate(synthFileOptions)
+	return config, experiment.ValidateInputs(config)
 }
 
-func (m *initWizard) buildConfig() (synthConfig, error) {
+func (m *initWizard) buildConfig() (synthesis.Config, error) {
 	config, err := m.datasetSelection()
 	if err != nil {
 		return config, err
 	}
-	settings := scientificSettings{}
-	for _, number := range settings.numbers() {
-		value, err := parseWizardNumber(*m.numbers[number.key], number.required)
+	settings := synthesis.Settings{}
+	for _, number := range settings.Numbers() {
+		value, err := parseWizardNumber(*m.numbers[number.Key], number.Required)
 		if err != nil {
-			return config, fmt.Errorf("%s: %w", number.key, err)
+			return config, fmt.Errorf("%s: %w", number.Key, err)
 		}
-		*number.value = value
+		*number.Value = value
 	}
 	settings.Microturbulence, err = parseWizardList(m.velocities)
 	if err != nil {
@@ -415,7 +425,7 @@ func (m *initWizard) buildConfig() (synthConfig, error) {
 		settings.AllowEndpoint = &m.endpoint
 	}
 	config.Settings = &settings
-	return config, validateInitializedConfig(config)
+	return config, experiment.Validate(config)
 }
 
 func (m *initWizard) formWidth() int { return max(10, min(92, m.width-2)) }
@@ -425,13 +435,13 @@ func (m *initWizard) refreshPreview() {
 	if m.stage == wizardPreview {
 		data = m.preview
 	} else if config, err := m.buildConfig(); err == nil {
-		data, _ = renderInitializedConfig(config, m.filename, false)
+		data, _ = experiment.Render(config, m.filename, false)
 	}
 	m.viewport.SetWidth(m.formWidth())
 	m.viewport.SetHeight(max(3, m.height-6))
 	label := "Settings and input selections passed validation."
 	if m.catalog.Notice != "" {
-		label += "\n" + datasetNotice(m.catalog.Notice)
+		label += "\n" + tui.Notice(m.catalog.Notice)
 	}
 	if m.stage == wizardReview {
 		label += "\n" + m.requirements()
@@ -440,7 +450,7 @@ func (m *initWizard) refreshPreview() {
 }
 
 func (m *initWizard) View() tea.View {
-	title := datasetHeading.Render("SynSP init  ·  " + wizardTitles[m.stage])
+	title := tui.Heading.Render("SynSP init  ·  " + wizardTitles[m.stage])
 	var body string
 	help := "Ctrl+B previous stage   Esc cancel"
 	switch {
@@ -458,7 +468,7 @@ func (m *initWizard) View() tea.View {
 	}
 	problem := ""
 	if m.problem != "" {
-		problem = "\n" + datasetError.Render(ansi.Truncate(datasetNotice(m.problem), max(1, m.width-2), "…"))
+		problem = "\n" + tui.Error.Render(ansi.Truncate(tui.Notice(m.problem), max(1, m.width-2), "…"))
 	}
 	view := tea.NewView(lipgloss.NewStyle().Padding(0, 1).Render(title + "\n\n" + body + problem + "\n" + ansi.Truncate(help, max(1, m.width-2), "…")))
 	view.AltScreen = true
@@ -483,7 +493,7 @@ func parseWizardNumber(text string, required bool) (*float64, error) {
 		return nil, nil
 	}
 	value, err := strconv.ParseFloat(strings.TrimSpace(text), 64)
-	if err != nil || !finite(value) {
+	if err != nil || (math.IsNaN(value) || math.IsInf(value, 0)) {
 		return nil, errors.New("enter a finite number")
 	}
 	return &value, nil

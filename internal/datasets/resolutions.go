@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-package cli
+package datasets
 
 import (
 	"context"
@@ -21,7 +21,7 @@ import (
 
 // Readers and downloaders can share the cache. Removal takes the exclusive
 // lock so its reference scan also protects in-progress downloads and runs.
-func (c datasetCache) lock(ctx context.Context, exclusive bool) (*flock.Flock, error) {
+func (c Cache) Lock(ctx context.Context, exclusive bool) (*flock.Flock, error) {
 	const name = ".cache.lock"
 	if info, err := c.root.Lstat(name); err == nil && !info.Mode().IsRegular() {
 		return nil, fmt.Errorf("cache lock must be a regular file")
@@ -39,47 +39,51 @@ func (c datasetCache) lock(ctx context.Context, exclusive bool) (*flock.Flock, e
 	return lock, nil
 }
 
-func resolutionPath(id datasetID) string {
+func resolutionPath(id ID) string {
 	return filepath.Join("resolutions", fmt.Sprintf("%x.json", sha256.Sum256([]byte(id.Key+"\x00"+id.Version))))
 }
 
-func (c datasetCache) saveResolution(ctx context.Context, resolution datasetResolution) error {
+func (c Cache) SaveResolution(ctx context.Context, resolution Resolution) error {
 	// Saved resolutions need only public identity, so keep request credentials in memory.
-	saved := datasetResolution{datasetID: resolution.datasetID}
+	saved := Resolution{ID: resolution.ID}
 	for _, entry := range resolution.Entries {
 		saved.Entries = append(saved.Entries, entry.public())
 	}
-	if err := c.publish(ctx, resolutionPath(saved.datasetID), func(w io.Writer) error {
+	if err := c.publish(ctx, resolutionPath(saved.ID), func(w io.Writer) error {
 		return json.NewEncoder(w).Encode(saved)
 	}); err != nil {
-		return fmt.Errorf("save resolution for %s: %w", saved.datasetID, err)
+		return fmt.Errorf("save resolution for %s: %w", saved.ID, err)
 	}
 	return nil
 }
 
-func (c datasetCache) readResolution(ctx context.Context, path string) (datasetResolution, error) {
+func (c Cache) LoadResolution(ctx context.Context, id ID) (Resolution, error) {
+	return c.readResolution(ctx, resolutionPath(id))
+}
+
+func (c Cache) readResolution(ctx context.Context, path string) (Resolution, error) {
 	file, err := c.openRegular(path)
 	if err != nil {
-		return datasetResolution{}, err
+		return Resolution{}, err
 	}
 	defer file.Close()
 	var saved struct {
-		datasetResolution
+		Resolution
 		// Older SynSP caches stored these entries by their PFANT filenames.
-		Files map[string]resolvedArtifact `json:"files"`
-		Extra []resolvedArtifact          `json:"extra"`
+		Files map[string]ResolvedArtifact `json:"files"`
+		Extra []ResolvedArtifact          `json:"extra"`
 	}
 	if err := readDatasetJSON(ctx, file, &saved); err != nil {
-		return datasetResolution{}, fmt.Errorf("read saved resolution %s: %w", path, err)
+		return Resolution{}, fmt.Errorf("read saved resolution %s: %w", path, err)
 	}
-	if saved.Key == "" || saved.Version == "" || resolutionPath(saved.datasetID) != path {
-		return datasetResolution{}, fmt.Errorf("invalid saved resolution identity in %s", path)
+	if saved.Key == "" || saved.Version == "" || resolutionPath(saved.ID) != path {
+		return Resolution{}, fmt.Errorf("invalid saved resolution identity in %s", path)
 	}
 	if len(saved.Entries) == 0 && strings.HasPrefix(saved.Key, "examples/") {
 		main := saved.Files["main.dat"]
 		main.Inputs = make(map[string]string)
 		for _, file := range saved.Files {
-			if file.datasetID != saved.datasetID {
+			if file.ID != saved.ID {
 				main.Inputs[file.Key] = file.Version
 				saved.Entries = append(saved.Entries, file)
 			}
@@ -90,28 +94,28 @@ func (c datasetCache) readResolution(ctx context.Context, path string) (datasetR
 		}
 		saved.Entries = append(saved.Entries, main)
 	}
-	resolution, err := saved.manifest().resolve(saved.datasetID)
+	resolution, err := saved.manifest().Resolve(saved.ID)
 	if err != nil || len(resolution.Entries) != len(saved.Entries) {
 		if err == nil {
 			err = fmt.Errorf("resolution contains duplicate or unreferenced artifacts")
 		}
-		return datasetResolution{}, fmt.Errorf("invalid saved resolution for %s: %w", saved.datasetID, err)
+		return Resolution{}, fmt.Errorf("invalid saved resolution for %s: %w", saved.ID, err)
 	}
 	return resolution, nil
 }
 
-func (r datasetResolution) manifest() datasetManifest {
-	m := make(datasetManifest)
+func (r Resolution) manifest() Manifest {
+	m := make(Manifest)
 	for _, entry := range r.Entries {
 		if m[entry.Key] == nil {
-			m[entry.Key] = make(map[string]artifact)
+			m[entry.Key] = make(map[string]Artifact)
 		}
-		m[entry.Key][entry.Version] = entry.artifact
+		m[entry.Key][entry.Version] = entry.Artifact
 	}
 	return m
 }
 
-func (c datasetCache) resolutions(ctx context.Context) ([]datasetResolution, error) {
+func (c Cache) resolutions(ctx context.Context) ([]Resolution, error) {
 	dir, err := c.root.Open("resolutions")
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
@@ -124,7 +128,7 @@ func (c datasetCache) resolutions(ctx context.Context) ([]datasetResolution, err
 	if err != nil {
 		return nil, err
 	}
-	var resolutions []datasetResolution
+	var resolutions []Resolution
 	for _, entry := range entries {
 		if strings.HasSuffix(entry.Name(), ".json") {
 			resolution, err := c.readResolution(ctx, filepath.Join("resolutions", entry.Name()))
@@ -137,12 +141,12 @@ func (c datasetCache) resolutions(ctx context.Context) ([]datasetResolution, err
 	return resolutions, nil
 }
 
-func (c datasetCache) cachedResolution(ctx context.Context, selector datasetID, rootsOnly bool) (datasetResolution, error) {
+func (c Cache) FindResolution(ctx context.Context, selector ID, rootsOnly bool) (Resolution, error) {
 	roots, err := c.resolutions(ctx)
 	if err != nil {
-		return datasetResolution{}, err
+		return Resolution{}, err
 	}
-	index := make(datasetManifest)
+	index := make(Manifest)
 	for _, root := range roots {
 		entries := root.Entries
 		if rootsOnly {
@@ -150,45 +154,45 @@ func (c datasetCache) cachedResolution(ctx context.Context, selector datasetID, 
 		}
 		for _, entry := range entries {
 			if index[entry.Key] == nil {
-				index[entry.Key] = make(map[string]artifact)
+				index[entry.Key] = make(map[string]Artifact)
 			}
-			index[entry.Key][entry.Version] = entry.artifact
+			index[entry.Key][entry.Version] = entry.Artifact
 		}
 	}
-	selector.Key = index.datasetKey(selector.Key)
+	selector.Key = index.DatasetKey(selector.Key)
 	versions := sortedKeys(index[selector.Key])
 	if len(versions) == 0 {
-		return datasetResolution{}, fmt.Errorf("%s has no saved dataset resolution", selector.Key)
+		return Resolution{}, fmt.Errorf("%s has no saved dataset resolution", selector.Key)
 	}
 	id, err := selectDatasetVersion(selector, versions)
 	if err != nil {
-		return datasetResolution{}, fmt.Errorf("select cached dataset: %w", err)
+		return Resolution{}, fmt.Errorf("select cached dataset: %w", err)
 	}
 	for _, root := range roots {
-		if root.datasetID == id {
+		if root.ID == id {
 			return root, nil
 		}
 	}
-	var selection datasetResolution
+	var selection Resolution
 	for _, root := range roots {
 		m := root.manifest()
 		if _, ok := m[id.Key][id.Version]; !ok {
 			continue
 		}
-		candidate, err := m.resolve(id)
+		candidate, err := m.Resolve(id)
 		if err != nil {
-			return datasetResolution{}, err
+			return Resolution{}, err
 		}
 		if len(selection.Entries) != 0 && !slices.EqualFunc(selection.Entries, candidate.Entries, sameArtifactContent) {
-			return datasetResolution{}, fmt.Errorf("conflicting cached resolutions for %s; pull its exact version directly", id)
+			return Resolution{}, fmt.Errorf("conflicting cached resolutions for %s; pull its exact version directly", id)
 		}
 		selection = candidate
 	}
 	return selection, nil
 }
 
-func sameArtifactContent(a, b resolvedArtifact) bool {
-	if a.datasetID != b.datasetID || a.SHA256 != b.SHA256 || *a.Size != *b.Size || !maps.Equal(a.Inputs, b.Inputs) {
+func sameArtifactContent(a, b ResolvedArtifact) bool {
+	if a.ID != b.ID || a.SHA256 != b.SHA256 || *a.Size != *b.Size || !maps.Equal(a.Inputs, b.Inputs) {
 		return false
 	}
 	if a.HeaderIndex == nil || b.HeaderIndex == nil {
@@ -197,14 +201,14 @@ func sameArtifactContent(a, b resolvedArtifact) bool {
 	return a.HeaderIndex.SHA256 == b.HeaderIndex.SHA256 && *a.HeaderIndex.Size == *b.HeaderIndex.Size
 }
 
-func (c datasetCache) removeResolution(ctx context.Context, target datasetResolution) (int, error) {
+func (c Cache) removeResolution(ctx context.Context, target Resolution) (int, error) {
 	roots, err := c.resolutions(ctx)
 	if err != nil {
 		return 0, err
 	}
 	retained := make(map[string]bool)
 	for _, root := range roots {
-		if root.datasetID != target.datasetID {
+		if root.ID != target.ID {
 			for _, file := range root.artifacts() {
 				retained[file.SHA256] = true
 			}
@@ -213,7 +217,7 @@ func (c datasetCache) removeResolution(ctx context.Context, target datasetResolu
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	if err := c.root.Remove(resolutionPath(target.datasetID)); err != nil {
+	if err := c.root.Remove(resolutionPath(target.ID)); err != nil {
 		return 0, err
 	}
 	removed := 0
@@ -227,13 +231,13 @@ func (c datasetCache) removeResolution(ctx context.Context, target datasetResolu
 		if err == nil {
 			removed++
 		} else if !errors.Is(err, fs.ErrNotExist) {
-			removeErr = errors.Join(removeErr, fmt.Errorf("remove cached %s: %w", file.datasetID, err))
+			removeErr = errors.Join(removeErr, fmt.Errorf("remove cached %s: %w", file.ID, err))
 		}
 	}
 	return removed, removeErr
 }
 
-func (c datasetCache) cacheStatus(a artifact) string {
+func (c Cache) cacheStatus(a Artifact) string {
 	if c.root == nil {
 		return "missing"
 	}

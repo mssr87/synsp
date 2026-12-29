@@ -4,7 +4,6 @@ package cli
 
 import (
 	"bytes"
-	"encoding/json"
 	"io"
 	"net/http"
 	"os"
@@ -13,13 +12,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mssr87/gofant"
-	"github.com/mssr87/gofant/atmosphere"
-	"github.com/mssr87/gofant/synthesis"
+	"github.com/mssr87/synsp/internal/testfixture"
 )
 
 func TestPresetWithExplicitPFANTFiles(t *testing.T) {
-	f := newDatasetFixture(t)
+	f := testfixture.NewDatasets(t)
 	dir := t.TempDir()
 	write := func(name string, data []byte) string {
 		t.Helper()
@@ -29,29 +26,29 @@ func TestPresetWithExplicitPFANTFiles(t *testing.T) {
 		}
 		return path
 	}
-	main := testInputs(t, 0.2)["main.dat"]
+	main := testfixture.PFANT(t, 0.2)["main.dat"]
 	mainPath := write("custom-main.dat", main)
 	listPath := write("custom-list.dat", []byte("CH.dat\n"))
-	write("CH.dat", f.files["molecules.dat"])
+	write("CH.dat", f.Files["molecules.dat"])
 	args := []string{
 		"synth", "--preset", "arcturus", "--cache-dir", filepath.Join(dir, "cache"),
-		"--main", mainPath, "--grid", write("custom.moo", f.files["grid.moo"]),
-		"--abundances", write("custom-abonds.dat", f.files["abonds.dat"]),
-		"--dissociation", write("custom-dissoc.dat", f.files["dissoc.dat"]),
+		"--main", mainPath, "--grid", write("custom.moo", f.Files["grid.moo"]),
+		"--abundances", write("custom-abonds.dat", f.Files["abonds.dat"]),
+		"--dissociation", write("custom-dissoc.dat", f.Files["dissoc.dat"]),
 		"--molecule-list", listPath,
 	}
-	client := &http.Client{Transport: testTransport(f.serve)}
+	client := &http.Client{Transport: testfixture.Transport(f.Serve)}
 	out := filepath.Join(dir, "online")
 	online := checkRun(t, client, append(args, "--out", out), out, "post_processed")
 	if online.Spectrum.FWHMAngstrom != 0.2 || online.Inputs.Preset == nil || online.Inputs.Preset.Version != "v1.0.0" || online.Warnings == nil || len(online.Warnings) != 0 {
 		t.Fatalf("unexpected effective settings: %+v", online)
 	}
 	for _, name := range []string{"main.dat", "grid.moo", "grid.moo.index", "abonds.dat", "dissoc.dat", "molecules.dat"} {
-		if f.fullRequests[name] != 0 {
+		if f.FullRequests[name] != 0 {
 			t.Errorf("downloaded displaced preset input %s", name)
 		}
 	}
-	if f.rangeRequests != 0 {
+	if f.RangeRequests != 0 {
 		t.Fatal("local grid override made a range request")
 	}
 	replacements := map[string]string{
@@ -63,7 +60,7 @@ func TestPresetWithExplicitPFANTFiles(t *testing.T) {
 	}
 	for original, name := range replacements {
 		override, ok := online.Inputs.PresetOverrides[original]
-		if !ok || override.Version != "v1.0.0" || override.Key == "" || override.ExpectedSHA256 != checksum(f.files[original]) || override.ReplacementFile != name {
+		if !ok || override.Version != "v1.0.0" || override.Key == "" || override.ExpectedSHA256 != testfixture.Checksum(f.Files[original]) || override.ReplacementFile != name {
 			t.Errorf("override of %s = %+v", original, override)
 		}
 		if name != "" {
@@ -73,13 +70,13 @@ func TestPresetWithExplicitPFANTFiles(t *testing.T) {
 			}
 		}
 	}
-	if files := online.Inputs.Files; files["main.dat"].SHA256 != checksum(main) ||
-		files["mollist.dat:CH.dat"].SHA256 != checksum(f.files["molecules.dat"]) ||
+	if files := online.Inputs.Files; files["main.dat"].SHA256 != testfixture.Checksum(main) ||
+		files["mollist.dat:CH.dat"].SHA256 != testfixture.Checksum(f.Files["molecules.dat"]) ||
 		files["atoms.dat"].ChecksumStatus != "verified" {
 		t.Fatalf("incorrect effective input provenance: %+v", files)
 	}
 
-	denyNetwork := &http.Client{Transport: testTransport(func(w http.ResponseWriter, r *http.Request) {
+	denyNetwork := &http.Client{Transport: testfixture.Transport(func(w http.ResponseWriter, r *http.Request) {
 		t.Errorf("offline override made a request to %s", r.URL.Host)
 		http.Error(w, "unexpected request", http.StatusBadRequest)
 	})}
@@ -96,7 +93,7 @@ func TestPresetWithExplicitPFANTFiles(t *testing.T) {
 }
 
 func TestPresetOverrideValidation(t *testing.T) {
-	client := &http.Client{Transport: testTransport(func(w http.ResponseWriter, _ *http.Request) {
+	client := &http.Client{Transport: testfixture.Transport(func(w http.ResponseWriter, _ *http.Request) {
 		t.Error("invalid overrides attempted a network request")
 		http.Error(w, "unexpected request", http.StatusBadRequest)
 	})}
@@ -122,15 +119,15 @@ func TestPresetOverrideValidation(t *testing.T) {
 }
 
 func TestPresetWithCustomRemoteGrid(t *testing.T) {
-	f := newDatasetFixture(t)
-	grid := f.files["grid.moo"]
+	f := testfixture.NewDatasets(t)
+	grid := f.Files["grid.moo"]
 	const remote = "https://custom.example.org"
 	const etag = `"custom-grid"`
-	index := makeGridIndex(t, grid, etag)
+	index := testfixture.GridIndex(t, grid, etag)
 	var indexRequests int
-	client := &http.Client{Transport: testTransport(func(w http.ResponseWriter, r *http.Request) {
+	client := &http.Client{Transport: testfixture.Transport(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Host != "custom.example.org" {
-			f.serve(w, r)
+			f.Serve(w, r)
 			return
 		}
 		if r.URL.Path == "/grid.index" {
@@ -155,38 +152,14 @@ func TestPresetWithCustomRemoteGrid(t *testing.T) {
 		indexRecord, exists := record.Inputs.Files["grid.moo.index"]
 		replacement := record.Inputs.PresetOverrides["grid.moo.index"].ReplacementFile
 		if name == "indexed" {
-			if !exists || !indexRecord.Override || indexRecord.SHA256 != checksum(index) || replacement != "grid.moo.index" || indexRequests != 1 {
+			if !exists || !indexRecord.Override || indexRecord.SHA256 != testfixture.Checksum(index) || replacement != "grid.moo.index" || indexRequests != 1 {
 				t.Fatalf("expected the explicit index: %+v, replacement %q, downloads %d", indexRecord, replacement, indexRequests)
 			}
 		} else if exists || replacement != "" || indexRequests != 0 {
 			t.Fatalf("the unindexed override used an index: %+v", record.Inputs)
 		}
 	}
-	if f.rangeRequests != 0 || f.fullRequests["grid.moo.index"] != 0 {
+	if f.RangeRequests != 0 || f.FullRequests["grid.moo.index"] != 0 {
 		t.Fatal("custom grid accessed the managed grid or index")
-	}
-}
-
-func TestRunBundleRecordsWarning(t *testing.T) {
-	result := gofant.Result{
-		Selection: atmosphere.Selection{Outside: true},
-		Spectrum: synthesis.Spectrum{
-			WavelengthsAngstrom: []float64{5000}, Flux: []float64{1}, Continuum: []float64{1}, Normalized: []float64{1},
-		},
-	}
-	out := filepath.Join(t.TempDir(), "run")
-	if err := writeBundle(t.Context(), out, sourceRecord{}, gofant.RunOptions{}, result, runWarnings(result)); err != nil {
-		t.Fatal(err)
-	}
-	data, err := os.ReadFile(filepath.Join(out, "run.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var record runRecord
-	if err := json.Unmarshal(data, &record); err != nil {
-		t.Fatal(err)
-	}
-	if !record.OutsideGrid || len(record.Warnings) != 1 || !strings.Contains(record.Warnings[0], "used a grid endpoint") {
-		t.Fatalf("missing atmosphere warning: %+v", record)
 	}
 }

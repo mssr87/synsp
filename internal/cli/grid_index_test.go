@@ -14,32 +14,20 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mssr87/gofant/pfantio"
+	"github.com/mssr87/synsp/internal/testfixture"
 )
 
-const (
-	gridIndexETag    = `"fixture-grid"`
-	gridIndexTestURL = "https://grid.example.org"
-)
-
-func makeGridIndex(t *testing.T, grid []byte, etag string) []byte {
-	t.Helper()
-	var index bytes.Buffer
-	if err := pfantio.WriteMOOHeaderIndex(&index, bytes.NewReader(grid), int64(len(grid)), etag); err != nil {
-		t.Fatal(err)
-	}
-	return index.Bytes()
-}
+const gridIndexTestURL = "https://grid.example.org"
 
 func serveIndexGrid(w http.ResponseWriter, r *http.Request, grid []byte) {
-	w.Header().Set("ETag", gridIndexETag)
+	w.Header().Set("ETag", testfixture.GridETag)
 	http.ServeContent(w, r, "grid.moo", time.Time{}, bytes.NewReader(grid))
 }
 
 func TestSynthesisWithGridIndex(t *testing.T) {
 	const models = 12
 	dir := t.TempDir()
-	files := testInputs(t, 0)
+	files := testfixture.PFANT(t, 0)
 	grid := bytes.Repeat(files["grid.moo"], models)
 	files["grid.moo"] = grid
 	for name, data := range files {
@@ -47,7 +35,7 @@ func TestSynthesisWithGridIndex(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	index := makeGridIndex(t, grid, gridIndexETag)
+	index := testfixture.GridIndex(t, grid, testfixture.GridETag)
 	var gridRequests, indexRequests atomic.Int64
 	mux := http.NewServeMux()
 	mux.HandleFunc("/grid.moo", func(w http.ResponseWriter, r *http.Request) {
@@ -58,7 +46,7 @@ func TestSynthesisWithGridIndex(t *testing.T) {
 		indexRequests.Add(1)
 		w.Write(index)
 	})
-	client := &http.Client{Transport: testTransport(mux.ServeHTTP)}
+	client := &http.Client{Transport: testfixture.Transport(mux.ServeHTTP)}
 	indexPath := filepath.Join(dir, "headers")
 	if err := os.WriteFile(indexPath, index, 0o600); err != nil {
 		t.Fatal(err)
@@ -114,10 +102,10 @@ func TestSynthesisWithGridIndex(t *testing.T) {
 				t.Fatalf("index eliminated %d grid requests, want %d", removed, models)
 			}
 			gridRecord := result.Inputs.Files["grid.moo"]
-			if gridRecord.ETag != gridIndexETag || gridRecord.SizeBytes != int64(len(grid)) || gridRecord.URL != mode.grid || gridRecord.SHA256 != "" {
+			if gridRecord.ETag != testfixture.GridETag || gridRecord.SizeBytes != int64(len(grid)) || gridRecord.URL != mode.grid || gridRecord.SHA256 != "" {
 				t.Fatalf("unexpected grid provenance: %+v", gridRecord)
 			}
-			if !hasIndex || provenance.Path+provenance.URL != mode.index || provenance.SHA256 != checksum(index) ||
+			if !hasIndex || provenance.Path+provenance.URL != mode.index || provenance.SHA256 != testfixture.Checksum(index) ||
 				provenance.SizeBytes != int64(len(index)) || !provenance.Override || provenance.ExpectedSHA256 != "" {
 				t.Fatalf("unexpected index provenance: %+v", provenance)
 			}
@@ -126,15 +114,15 @@ func TestSynthesisWithGridIndex(t *testing.T) {
 }
 
 func TestSynthesisRejectsBadGridIndex(t *testing.T) {
-	grid := testGrid(t)
-	index := makeGridIndex(t, grid, gridIndexETag)
+	grid := testfixture.Grid(t)
+	index := testfixture.GridIndex(t, grid, testfixture.GridETag)
 	for _, tc := range []struct {
 		name  string
 		index []byte
 		want  string
 	}{
-		{"etag", makeGridIndex(t, grid, `"other-version"`), "source version differs"},
-		{"size", makeGridIndex(t, bytes.Repeat(grid, 2), gridIndexETag), "records source size"},
+		{"etag", testfixture.GridIndex(t, grid, `"other-version"`), "source version differs"},
+		{"size", testfixture.GridIndex(t, bytes.Repeat(grid, 2), testfixture.GridETag), "records source size"},
 		{"corrupt", append([]byte("broken"), index...), "unsupported .moo header index format"},
 		{"truncated", index[:len(index)-1], "unexpected EOF"},
 	} {
@@ -142,7 +130,7 @@ func TestSynthesisRejectsBadGridIndex(t *testing.T) {
 			mux := http.NewServeMux()
 			mux.HandleFunc("/grid.moo", func(w http.ResponseWriter, r *http.Request) { serveIndexGrid(w, r, grid) })
 			mux.HandleFunc("/index", func(w http.ResponseWriter, _ *http.Request) { w.Write(tc.index) })
-			client := &http.Client{Transport: testTransport(mux.ServeHTTP)}
+			client := &http.Client{Transport: testfixture.Transport(mux.ServeHTTP)}
 			dir := t.TempDir()
 			out := filepath.Join(dir, "run")
 			var stderr bytes.Buffer
@@ -170,11 +158,11 @@ func TestGridIndexFlagRequiresRemoteGrid(t *testing.T) {
 func TestSynthesisCancelsGridIndexDownload(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	grid := testGrid(t)
+	grid := testfixture.Grid(t)
 	mux := http.NewServeMux()
 	mux.HandleFunc("/grid.moo", func(w http.ResponseWriter, r *http.Request) { serveIndexGrid(w, r, grid) })
 	mux.HandleFunc("/index", func(_ http.ResponseWriter, _ *http.Request) { cancel() })
-	client := &http.Client{Transport: testTransport(mux.ServeHTTP)}
+	client := &http.Client{Transport: testfixture.Transport(mux.ServeHTTP)}
 	dir := t.TempDir()
 	out := filepath.Join(dir, "run")
 	var stderr bytes.Buffer

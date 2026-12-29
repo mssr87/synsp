@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-package cli
+package datasetbrowser
 
 import (
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"slices"
 	"strings"
@@ -15,36 +16,38 @@ import (
 	"charm.land/bubbles/v2/spinner"
 	"charm.land/bubbles/v2/viewport"
 	tea "charm.land/bubbletea/v2"
+
+	"github.com/mssr87/synsp/internal/datasets"
 )
 
-type datasetUIService interface {
-	browse(context.Context, datasetCatalog, bool) (datasetCatalog, error)
-	perform(context.Context, datasetID, datasetAction, runReport, func(datasetTransfer)) (string, error)
+type Service interface {
+	Browse(context.Context, datasets.Catalog, bool) (datasets.Catalog, error)
+	Perform(context.Context, datasets.ID, datasets.Action, func(datasets.Transfer)) (datasets.OperationResult, error)
 }
 
 type datasetTask struct {
-	action  datasetAction
-	id      datasetID
+	action  datasets.Action
+	id      datasets.ID
 	refresh bool
 }
 
 type datasetJob struct {
 	cancel   context.CancelFunc
-	progress chan datasetTransfer
+	progress chan datasets.Transfer
 	done     chan struct{}
 	result   datasetJobResult
 }
 
 type datasetJobResult struct {
 	job     *datasetJob
-	catalog datasetCatalog
+	catalog datasets.Catalog
 	status  string
 	err     error
 }
 
 type datasetJobProgress struct {
 	job      *datasetJob
-	transfer datasetTransfer
+	transfer datasets.Transfer
 }
 
 func (j *datasetJob) listen() tea.Cmd {
@@ -60,29 +63,29 @@ func (j *datasetJob) listen() tea.Cmd {
 
 type datasetTUI struct {
 	ctx           context.Context
-	service       datasetUIService
-	catalog       datasetCatalog
+	service       Service
+	catalog       datasets.Catalog
 	list          list.Model
 	detail        viewport.Model
 	spinner       spinner.Model
 	progress      progress.Model
 	width, height int
 	detailFocused bool
-	detailID      datasetID
+	detailID      datasets.ID
 	category      string
-	availability  datasetAvailability
+	availability  datasets.Availability
 	job           *datasetJob
 	task, retry   datasetTask
 	hasRetry      bool
 	quitting      bool
 	canceling     bool
-	pendingRemove datasetID
-	transfer      datasetTransfer
+	pendingRemove datasets.ID
+	transfer      datasets.Transfer
 	status        string
 	statusError   bool
 }
 
-func runDatasetTUI(ctx context.Context, manager datasetManager, input io.Reader, output io.Writer) error {
+func Run(ctx context.Context, manager Service, input io.Reader, output io.Writer) error {
 	model := newDatasetTUI(ctx, manager)
 	program := tea.NewProgram(model, tea.WithContext(ctx), tea.WithInput(input), tea.WithOutput(output))
 	_, err := program.Run()
@@ -94,7 +97,7 @@ func runDatasetTUI(ctx context.Context, manager datasetManager, input io.Reader,
 	return err
 }
 
-func newDatasetTUI(ctx context.Context, service datasetUIService) *datasetTUI {
+func newDatasetTUI(ctx context.Context, service Service) *datasetTUI {
 	items := list.New(nil, datasetDelegate{}, 60, 12)
 	items.DisableQuitKeybindings()
 	items.SetShowTitle(false)
@@ -113,18 +116,18 @@ func (m *datasetTUI) Init() tea.Cmd {
 
 func (m *datasetTUI) start(task datasetTask) tea.Cmd {
 	ctx, cancel := context.WithCancel(m.ctx)
-	job := &datasetJob{cancel: cancel, progress: make(chan datasetTransfer, 1), done: make(chan struct{})}
+	job := &datasetJob{cancel: cancel, progress: make(chan datasets.Transfer, 1), done: make(chan struct{})}
 	previous := m.catalog
-	m.job, m.task, m.transfer = job, task, datasetTransfer{}
+	m.job, m.task, m.transfer = job, task, datasets.Transfer{}
 	m.status, m.statusError, m.canceling = "", false, false
 	go func() {
 		defer close(job.done)
 		defer cancel()
 		result := datasetJobResult{job: job, catalog: previous}
 		if task.refresh {
-			result.catalog, result.err = m.service.browse(ctx, previous, true)
+			result.catalog, result.err = m.service.Browse(ctx, previous, true)
 		} else {
-			result.status, result.err = m.service.perform(ctx, task.id, task.action, runReport{quiet: true}, func(update datasetTransfer) {
+			operation, err := m.service.Perform(ctx, task.id, task.action, func(update datasets.Transfer) {
 				// Keep the newest update without making HTTP reads wait for the screen.
 				select {
 				case <-job.progress:
@@ -132,8 +135,12 @@ func (m *datasetTUI) start(task datasetTask) tea.Cmd {
 				}
 				job.progress <- update
 			})
+			result.err = err
+			if err == nil {
+				result.status = operationStatus(task.action, operation)
+			}
 			if m.ctx.Err() == nil {
-				catalog, err := m.service.browse(m.ctx, previous, false)
+				catalog, err := m.service.Browse(m.ctx, previous, false)
 				result.catalog = catalog
 				if err != nil {
 					result.catalog.Notice = "Could not refresh cache status. Press r to retry. " + err.Error()
@@ -188,9 +195,9 @@ func (m *datasetTUI) finish(msg datasetJobResult) tea.Cmd {
 		m.status = "Canceled. Press R to try again."
 	case msg.err != nil:
 		m.status, m.statusError = msg.err.Error()+" Press R to retry.", true
-	case m.task.action == datasetPull:
+	case m.task.action == datasets.Pull:
 		m.status = "Downloaded and verified " + m.task.id.String()
-	case m.task.action == datasetVerify:
+	case m.task.action == datasets.Verify:
 		m.status = "Verified " + m.task.id.String()
 	default:
 		m.status = msg.status
@@ -200,7 +207,7 @@ func (m *datasetTUI) finish(msg datasetJobResult) tea.Cmd {
 
 func (m *datasetTUI) key(msg tea.KeyPressMsg) tea.Cmd {
 	key := msg.String()
-	if key == "ctrl+c" || (key == "q" && !m.list.SettingFilter() && m.pendingRemove == (datasetID{})) {
+	if key == "ctrl+c" || (key == "q" && !m.list.SettingFilter() && m.pendingRemove == (datasets.ID{})) {
 		if m.job != nil {
 			m.quitting, m.canceling = true, true
 			m.job.cancel()
@@ -208,14 +215,14 @@ func (m *datasetTUI) key(msg tea.KeyPressMsg) tea.Cmd {
 		}
 		return tea.Quit
 	}
-	if m.pendingRemove != (datasetID{}) {
+	if m.pendingRemove != (datasets.ID{}) {
 		id := m.pendingRemove
 		switch key {
 		case "y":
-			m.pendingRemove = datasetID{}
-			return m.start(datasetTask{action: datasetRemove, id: id})
+			m.pendingRemove = datasets.ID{}
+			return m.start(datasetTask{action: datasets.Remove, id: id})
 		case "n", "esc", "enter":
-			m.pendingRemove = datasetID{}
+			m.pendingRemove = datasets.ID{}
 		}
 		return nil
 	}
@@ -251,7 +258,7 @@ func (m *datasetTUI) key(msg tea.KeyPressMsg) tea.Cmd {
 		m.category = categories[(slices.Index(categories, m.category)+1)%len(categories)]
 		return m.rebuildList()
 	case "s":
-		statuses := []datasetAvailability{"", datasetCached, datasetPartial, datasetRemote, datasetUnavailable}
+		statuses := []datasets.Availability{"", datasets.Cached, datasets.Partial, datasets.Remote, datasets.Unavailable}
 		m.availability = statuses[(slices.Index(statuses, m.availability)+1)%len(statuses)]
 		return m.rebuildList()
 	case "[", "]":
@@ -277,7 +284,7 @@ func (m *datasetTUI) action(key string) tea.Cmd {
 		return m.start(datasetTask{refresh: true})
 	case "R":
 		if m.hasRetry {
-			if m.retry.action == datasetRemove {
+			if m.retry.action == datasets.Remove {
 				m.pendingRemove = m.retry.id
 				return nil
 			}
@@ -295,22 +302,22 @@ func (m *datasetTUI) action(key string) tea.Cmd {
 			m.status, m.statusError = "Download unavailable. Press r to refresh the manifest.", true
 			return nil
 		}
-		return m.start(datasetTask{action: datasetPull, id: item.datasetID})
+		return m.start(datasetTask{action: datasets.Pull, id: item.ID})
 	case "v":
-		return m.start(datasetTask{action: datasetVerify, id: item.datasetID})
+		return m.start(datasetTask{action: datasets.Verify, id: item.ID})
 	case "x":
 		if !item.Tracked {
 			m.status, m.statusError = "This version has no saved resolution to remove. Shared dependencies are removed with their saved collections.", true
 		} else {
-			m.pendingRemove = item.datasetID
+			m.pendingRemove = item.ID
 		}
 	}
 	return nil
 }
 
-func (m *datasetTUI) selected() (datasetInfo, bool) {
+func (m *datasetTUI) selected() (datasets.Info, bool) {
 	item, ok := m.list.SelectedItem().(datasetListItem)
-	return item.datasetInfo, ok
+	return item.Info, ok
 }
 
 func (m *datasetTUI) rebuildList() tea.Cmd {
@@ -330,7 +337,7 @@ func (m *datasetTUI) rebuildList() tea.Cmd {
 	})
 	cmd := m.list.SetItems(matches)
 	for i, item := range m.list.VisibleItems() {
-		if item.(datasetListItem).datasetID == previous.datasetID {
+		if item.(datasetListItem).ID == previous.ID {
 			m.list.Select(i)
 			break
 		}
@@ -368,8 +375,15 @@ func (m *datasetTUI) stepVersion(forward bool) {
 	}
 }
 
-type datasetListItem struct{ datasetInfo }
+type datasetListItem struct{ datasets.Info }
 
 func (i datasetListItem) FilterValue() string {
 	return strings.Join([]string{i.Key, i.Version, i.Category}, " ")
+}
+
+func operationStatus(action datasets.Action, result datasets.OperationResult) string {
+	if action == datasets.Remove {
+		return fmt.Sprintf("Removed %s and %d unshared cached files", result.ID, result.Removed)
+	}
+	return fmt.Sprintf("Verified %s in %s", result.ID, result.CacheDir)
 }
