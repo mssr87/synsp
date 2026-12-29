@@ -69,7 +69,7 @@ func TestNativeConfigWithoutMain(t *testing.T) {
 	config := writeConfigFixture(t, filepath.Join(dir, "experiment.yaml"), []byte(body))
 	out := filepath.Join(dir, "native")
 	record := checkRun(t, http.DefaultClient, []string{
-		"synth", "--config", config, "--molecule-list", list, "--out", out,
+		"synth", config, "--molecule-list", list, "--out", out,
 	}, out, "post_processed")
 	compareSpectra(t, legacyOut, out)
 	if record.Inputs.Config == nil || record.Inputs.Config.Path != config || record.Inputs.Config.SHA256 != testfixture.Checksum([]byte(body)) {
@@ -94,7 +94,7 @@ inputs:
 ` + fixtureNativeSettings
 	explicitConfig := writeConfigFixture(t, filepath.Join(dir, "explicit.yaml"), []byte(explicit))
 	explicitOut := filepath.Join(dir, "explicit")
-	checkRun(t, http.DefaultClient, []string{"synth", "--config", explicitConfig, "--offline", "--out", explicitOut}, explicitOut, "post_processed")
+	checkRun(t, http.DefaultClient, []string{"synth", explicitConfig, "--offline", "--out", explicitOut}, explicitOut, "post_processed")
 	compareSpectra(t, legacyOut, explicitOut)
 }
 
@@ -109,7 +109,7 @@ func TestNativePresetAndExplicitZeroOverrides(t *testing.T) {
 	config := writeConfigFixture(t, filepath.Join(dir, "experiment.yml"), []byte(body))
 	out := filepath.Join(dir, "native")
 	record := checkRun(t, client, []string{
-		"synth", "--config", config, "--out", out, "--cache-dir", filepath.Join(dir, "cache"),
+		"synth", config, "--out", out, "--cache-dir", filepath.Join(dir, "cache"),
 		"--metallicity", "0", "--abundance-offset", "0", "--gaussian-fwhm", "0", "--hydrogen-metallicity", "-0.25",
 	}, out, "raw")
 	if record.Inputs.Preset == nil || record.Inputs.Preset.Version != "v2.0.0" || record.Inputs.Files["grid.moo"].Path != grid {
@@ -122,6 +122,17 @@ func TestNativePresetAndExplicitZeroOverrides(t *testing.T) {
 	if got.AbundanceOffsetDex != 0 || got.AtmosphereFeHDex != 0 || got.HydrogenMetallicity == nil ||
 		*got.HydrogenMetallicity != -0.25 || got.IntervalWidthAngstrom != 1 || record.Spectrum.FWHMAngstrom != 0 {
 		t.Fatalf("incorrect flag precedence: %+v, spectrum %+v", got, record.Spectrum)
+	}
+
+	overrideGrid := writeConfigFixture(t, filepath.Join(dir, "override-grid.moo"), f.Files["grid.moo"])
+	overrideOut := filepath.Join(dir, "override")
+	override := checkRun(t, client, []string{
+		"synth", "--version", "v1.0.0", "--out", overrideOut, config,
+		"--grid", overrideGrid, "--metallicity", "0", "--gaussian-fwhm", "0",
+		"--cache-dir", filepath.Join(dir, "cache"),
+	}, overrideOut, "raw")
+	if override.Inputs.Preset == nil || override.Inputs.Preset.Version != "v1.0.0" || override.Inputs.Files["grid.moo"].Path != overrideGrid {
+		t.Fatalf("explicit version or file flag did not override YAML: %+v", override.Inputs)
 	}
 }
 
@@ -159,7 +170,9 @@ func TestInvalidNativeConfigFailsBeforeNetwork(t *testing.T) {
 		{"extra document", "version: 1\npreset: arcturus\n---\nversion: 1\n", "one YAML document", nil},
 		{"json", `{"version":1,"preset":"arcturus"}`, "must be YAML", nil},
 		{"conflicting bases", "version: 1\npreset: arcturus\ninput_dir: inputs\n", "choose either preset or input_dir", nil},
-		{"CLI base conflict", "version: 1\npreset: arcturus\n", "select preset or input_dir in the YAML file", []string{"--input-dir", "inputs"}},
+		{"CLI input directory conflict", "version: 1\npreset: arcturus\n", "choose one base configuration source", []string{"--input-dir", "inputs"}},
+		{"CLI preset conflict", "version: 1\ninput_dir: inputs\n", "choose one base configuration source", []string{"--preset", "arcturus"}},
+		{"extra positional path", "version: 1\npreset: arcturus\n", "accepts at most 1 arg", []string{"other.yaml"}},
 		{"missing required field", "version: 1\npreset: arcturus\nsettings: {}\n", "settings.temperature_k is required", nil},
 		{"nonfinite flags", "version: 1\npreset: arcturus\n", "must be finite", []string{"--metallicity", "NaN"}},
 		{"zero step", "version: 1\npreset: arcturus\n", "must be positive", []string{"--wavelength-step", "0"}},
@@ -171,7 +184,7 @@ func TestInvalidNativeConfigFailsBeforeNetwork(t *testing.T) {
 			dir := t.TempDir()
 			config := writeConfigFixture(t, filepath.Join(dir, "experiment.yaml"), []byte(tc.yaml))
 			var stderr bytes.Buffer
-			args := append([]string{"synth", "--config", config, "--cache-dir", filepath.Join(dir, "cache"), "--out", filepath.Join(dir, "run")}, tc.flags...)
+			args := append([]string{"synth", config, "--cache-dir", filepath.Join(dir, "cache"), "--out", filepath.Join(dir, "run")}, tc.flags...)
 			if code := run(t.Context(), args, io.Discard, &stderr, client); code != 1 || !strings.Contains(stderr.String(), tc.want) {
 				t.Fatalf("invalid config returned %d: %s", code, &stderr)
 			}

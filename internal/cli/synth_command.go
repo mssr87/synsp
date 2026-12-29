@@ -15,12 +15,12 @@ import (
 func synthCommand(client *http.Client, cacheDir *string) *cobra.Command {
 	var req synthesis.Request
 	var quiet, verbose bool
-	var configFile, gridIndexFlag string
+	var gridIndexFlag string
 	var readScience func() bool
 	files := synthesis.FileOptions()
 	cmd := &cobra.Command{
-		Use:   "synth",
-		Short: "Synthesize one spectrum from caller-selected PFANT inputs",
+		Use:   "synth [experiment.yaml]",
+		Short: "Synthesize one spectrum from YAML or PFANT inputs",
 		Long: `Synthesize one stellar spectrum from PFANT or native YAML settings.
 
 Use --input-dir for standard PFANT filenames, or supply every required file
@@ -33,9 +33,10 @@ also override preset inputs. With a preset, supply --abundances and
 pull, then use --offline. Use --remote-only to load remote inputs without
 opening a persistent dataset cache.
 
-Use --config to load a versioned YAML configuration with input paths and
-optional native settings. A native settings block replaces main.dat. An
-explicit scientific flag overrides the corresponding setting in any base.
+Pass a versioned YAML configuration as the positional argument to select
+input paths and optional native settings. Choose the YAML file, --preset,
+or --input-dir as the base. A native settings block replaces main.dat.
+An explicit scientific flag overrides the corresponding setting in any base.
 
 Supply --molecules for a single catalog or --molecule-list for a list.
 List entries resolve relative to --input-dir when supplied, or relative to
@@ -48,11 +49,20 @@ broadening in angstroms, and the CSV uses the processed spectrum when enabled.
 The metadata records whether the absolute columns are disk-integrated flux
 or specific intensity at a disk position.`,
 		Example: `  synsp synth --preset arcturus --out ./run
-  synsp synth --config experiment.yaml --out ./native-run
+  synsp synth experiment.yaml --workers 8 --out ./native-run
   synsp synth --input-dir ./pfant-run --out ./local-run
   synsp synth -i ./pfant-run -g https://example.org/grid.moo -a ./custom-abonds.dat -o ./custom-run`,
-		Args: cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, _ []string) error {
+		Args: cobra.MaximumNArgs(1),
+		ValidArgsFunction: func(cmd *cobra.Command, args []string, _ string) ([]string, cobra.ShellCompDirective) {
+			if len(args) > 0 || cmd.Flags().Changed("preset") || cmd.Flags().Changed("input-dir") {
+				return nil, cobra.ShellCompDirectiveNoFileComp
+			}
+			return []string{"yaml", "yml"}, cobra.ShellCompDirectiveFilterFileExt
+		},
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if len(args) > 0 && (cmd.Flags().Changed("preset") || cmd.Flags().Changed("input-dir")) {
+				return errors.New("choose one base configuration source: a YAML file, --preset, or --input-dir")
+			}
 			if cmd.Flags().Changed("preset") && req.Preset == "" {
 				return errors.New("--preset requires a name")
 			}
@@ -60,14 +70,11 @@ or specific intensity at a disk position.`,
 				return errors.New("choose either --preset or --input-dir")
 			}
 			req.Overrides = make(map[string]string)
-			if cmd.Flags().Changed("config") {
-				if configFile == "" {
-					return errors.New("--config requires a YAML file path")
+			if len(args) > 0 {
+				if args[0] == "" {
+					return errors.New("provide a nonempty YAML configuration path")
 				}
-				if cmd.Flags().Changed("preset") || cmd.Flags().Changed("input-dir") {
-					return errors.New("with --config, select preset or input_dir in the YAML file")
-				}
-				if err := req.LoadConfig(configFile, cmd.Flags().Changed("version")); err != nil {
+				if err := req.LoadConfig(args[0], cmd.Flags().Changed("version")); err != nil {
 					return err
 				}
 			}
@@ -113,7 +120,6 @@ or specific intensity at a disk position.`,
 		},
 	}
 	flags := cmd.Flags()
-	flags.StringVar(&configFile, "config", "", "Path to a versioned YAML synthesis configuration")
 	readScience = registerScienceFlags(flags, &req.Science)
 	flags.StringVarP(&req.InputDir, "input-dir", "i", "", "Directory supplying default PFANT inputs")
 	flags.StringVar(&req.Preset, "preset", "", "Published PFANT setup to resolve through the dataset manifest")

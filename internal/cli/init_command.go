@@ -28,12 +28,35 @@ func initCommand(client *http.Client, cacheDir *string) *cobra.Command {
 
 func createInitCommand(client *http.Client, cacheDir *string, terminal initTerminal) *cobra.Command {
 	var selection experiment.Selection
-	var out string
 	var interactive, force bool
 	cmd := &cobra.Command{
-		Use: "init", Short: "Generate an editable YAML synthesis configuration", Args: cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, _ []string) error {
+		Use:   "init [experiment.yaml]",
+		Short: "Generate an editable YAML synthesis configuration",
+		Long: `Generate an editable YAML synthesis configuration.
+
+Run without arguments in a terminal to open the wizard. Pass a destination
+to generate YAML directly, or use - to print YAML to stdout. Use --interactive
+with a destination to open the wizard with that path filled in.`,
+		Example: `  synsp init
+  synsp init experiment.yaml --preset arcturus
+  synsp init imported.yaml --input-dir ./pfant-run
+  synsp init - --preset arcturus`,
+		Args: cobra.MaximumNArgs(1),
+		ValidArgsFunction: func(_ *cobra.Command, args []string, _ string) ([]string, cobra.ShellCompDirective) {
+			if len(args) > 0 {
+				return nil, cobra.ShellCompDirectiveNoFileComp
+			}
+			return nil, cobra.ShellCompDirectiveDefault
+		},
+		RunE: func(cmd *cobra.Command, args []string) error {
 			in, stdout := cmd.InOrStdin(), cmd.OutOrStdout()
+			var out string
+			if len(args) > 0 {
+				out = args[0]
+				if out == "" {
+					return errors.New("provide a nonempty destination path or - for stdout")
+				}
+			}
 			if selection.Preset != "" && selection.InputDir != "" {
 				return errors.New("choose either --preset or --input-dir")
 			}
@@ -44,8 +67,8 @@ func createInitCommand(client *http.Client, cacheDir *string, terminal initTermi
 				return errors.New("--preset and --input-dir require a value when provided")
 			}
 			service := experiment.Initializer{Datasets: datasets.Manager{Client: client, CacheDir: *cacheDir}}
-			bare := true
-			for _, name := range []string{"preset", "version", "input-dir", "out", "interactive", "force"} {
+			bare := len(args) == 0
+			for _, name := range []string{"preset", "version", "input-dir", "interactive", "force"} {
 				bare = bare && !cmd.Flags().Changed(name)
 			}
 			if interactive || (bare && terminal.interactive(in, stdout)) {
@@ -58,7 +81,7 @@ func createInitCommand(client *http.Client, cacheDir *string, terminal initTermi
 				return terminal.start(cmd.Context(), service, selection, out, in, stdout)
 			}
 			if out == "" {
-				return errors.New("use --out FILE or --out - for non-interactive initialization")
+				return errors.New("provide a destination file or - for non-interactive initialization")
 			}
 			if out != "-" {
 				if err := experiment.DestinationAvailable(out, force); err != nil {
@@ -86,7 +109,6 @@ func createInitCommand(client *http.Client, cacheDir *string, terminal initTermi
 	flags.StringVar(&selection.Preset, "preset", "", "Use the settings and dataset pins from a published preset")
 	flags.StringVar(&selection.Version, "version", synthesis.DefaultPresetVersion, "Exact preset version")
 	flags.StringVarP(&selection.InputDir, "input-dir", "i", "", "Import settings from a PFANT input directory")
-	flags.StringVarP(&out, "out", "o", "", "Output YAML file, or - for stdout")
 	flags.BoolVar(&interactive, "interactive", false, "Open the configuration wizard")
 	flags.BoolVar(&force, "force", false, "Replace an existing regular file in non-interactive mode")
 	return cmd

@@ -82,7 +82,7 @@ func ReadConfig(path string) (Config, InputRecord, error) {
 func (r *Request) LoadConfig(path string, versionExplicit bool) error {
 	config, record, err := ReadConfig(path)
 	if err != nil {
-		return fmt.Errorf("read --config %q: %w", path, err)
+		return fmt.Errorf("read YAML configuration %q: %w", path, err)
 	}
 	r.Config = &record
 	return r.ApplyConfig(config, filepath.Dir(record.Path), versionExplicit)
@@ -90,17 +90,17 @@ func (r *Request) LoadConfig(path string, versionExplicit bool) error {
 
 func (r *Request) ApplyConfig(config Config, base string, versionExplicit bool) error {
 	if config.Preset != "" && config.InputDir != "" {
-		return errors.New("in --config, choose either preset or input_dir")
+		return errors.New("in YAML, choose either preset or input_dir")
 	}
 	if inputio.IsHTTP(config.InputDir) {
-		return errors.New("in --config, input_dir must be a local directory")
+		return errors.New("in YAML, input_dir must be a local directory")
 	}
 	if config.InputDir != "" && len(config.Datasets) != 0 {
-		return errors.New("in --config, use explicit inputs to mix local files and published datasets")
+		return errors.New("in YAML, use explicit inputs to mix local files and published datasets")
 	}
 	if config.PresetVersion != "" {
 		if config.Preset == "" {
-			return errors.New("in --config, preset_version requires preset")
+			return errors.New("in YAML, preset_version requires preset")
 		}
 		if !versionExplicit {
 			r.Version = config.PresetVersion
@@ -119,10 +119,10 @@ func (r *Request) ApplyConfig(config Config, base string, versionExplicit bool) 
 		address := config.Inputs[option]
 		name, ok := names[option]
 		if !ok {
-			return fmt.Errorf("unknown --config inputs field %q", option)
+			return fmt.Errorf("unknown YAML inputs field %q", option)
 		}
 		if address == "" {
-			return fmt.Errorf("--config inputs.%s requires a path or HTTP(S) URL", option)
+			return fmt.Errorf("YAML inputs.%s requires a path or HTTP(S) URL", option)
 		}
 		if name == "grid-index" {
 			r.GridIndex = configPath(base, address)
@@ -145,7 +145,7 @@ func (r *Request) ApplyConfig(config Config, base string, versionExplicit bool) 
 		}
 	}
 	if r.Overrides["molecules.dat"] != "" && r.Overrides["mollist.dat"] != "" {
-		return errors.New("in --config inputs, choose either molecules or molecule-list")
+		return errors.New("in YAML inputs, choose either molecules or molecule-list")
 	}
 	return nil
 }

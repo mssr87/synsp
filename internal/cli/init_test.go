@@ -25,7 +25,7 @@ func TestInitPresetProducesEquivalentYAML(t *testing.T) {
 	client := &http.Client{Transport: testfixture.Transport(f.Serve)}
 	dir := t.TempDir()
 	cache := filepath.Join(dir, "cache")
-	data := runDatasetCommand(t, client, "init", "--cache-dir", cache, "--preset", "arcturus", "--out", "-")
+	data := runDatasetCommand(t, client, "init", "-", "--cache-dir", cache, "--preset", "arcturus")
 	if !strings.Contains(data, "preset_version: v1.0.0") || !strings.Contains(data, "temperature_k: 4500 #") || strings.Contains(data, "\nexecution:") ||
 		f.FullRequests["main.dat"] != 1 || len(f.FullRequests) != 2 || f.RangeRequests != 0 {
 		t.Fatalf("unexpected initialization:\n%s\nrequests %v", data, f.FullRequests)
@@ -39,7 +39,7 @@ func TestInitPresetProducesEquivalentYAML(t *testing.T) {
 		t.Fatalf("explicit zero did not round-trip: %+v (%v)", config, err)
 	}
 	generated := filepath.Join(dir, "generated")
-	record := checkRun(t, client, []string{"synth", "--config", configFile, "--cache-dir", cache, "--out", generated}, generated, "raw")
+	record := checkRun(t, client, []string{"synth", configFile, "--cache-dir", cache, "--out", generated}, generated, "raw")
 	if !record.Inputs.PresetOverrides["main.dat"].ReplacementConfig || f.FullRequests["main.dat"] != 1 {
 		t.Fatalf("configured synthesis loaded preset main.dat: %+v", record.Inputs)
 	}
@@ -60,27 +60,27 @@ func TestInitImportPathsAndOverwrite(t *testing.T) {
 		writeConfigFixture(t, filepath.Join(dataDir, name), data)
 	}
 	configPath := filepath.Join(configDir, "experiment.yaml")
-	runDatasetCommand(t, http.DefaultClient, "init", "--input-dir", dataDir, "--out", configPath)
+	runDatasetCommand(t, http.DefaultClient, "init", configPath, "--input-dir", dataDir)
 	config, _, err := synthesis.ReadConfig(configPath)
 	if err != nil || config.InputDir != "../pfant" {
 		t.Fatalf("relative import path = %q (%v)", config.InputDir, err)
 	}
 	fromConfig, fromLegacy := filepath.Join(dir, "native"), filepath.Join(dir, "legacy")
-	checkRun(t, http.DefaultClient, []string{"synth", "--config", configPath, "--out", fromConfig}, fromConfig, "post_processed")
+	checkRun(t, http.DefaultClient, []string{"synth", configPath, "--out", fromConfig}, fromConfig, "post_processed")
 	checkRun(t, http.DefaultClient, []string{"synth", "--input-dir", dataDir, "--out", fromLegacy}, fromLegacy, "post_processed")
 	compareSpectra(t, fromConfig, fromLegacy)
 
 	const previous = "existing work\n"
 	writeConfigFixture(t, configPath, []byte(previous))
 	var stderr bytes.Buffer
-	if code := run(t.Context(), []string{"init", "--out", configPath}, io.Discard, &stderr, http.DefaultClient); code != 1 ||
+	if code := run(t.Context(), []string{"init", configPath}, io.Discard, &stderr, http.DefaultClient); code != 1 ||
 		!strings.Contains(stderr.String(), "already exists") {
 		t.Fatalf("overwrite refused with %d: %s", code, &stderr)
 	}
 	if got, err := os.ReadFile(configPath); err != nil || string(got) != previous {
 		t.Fatalf("refused overwrite changed file: %q (%v)", got, err)
 	}
-	runDatasetCommand(t, http.DefaultClient, "init", "--force", "--out", configPath)
+	runDatasetCommand(t, http.DefaultClient, "init", "--force", configPath)
 	if got, err := os.ReadFile(configPath); err != nil || !bytes.Contains(got, []byte("Required. Effective temperature in kelvin")) {
 		t.Fatalf("generic template lacks required values: %s (%v)", got, err)
 	}
@@ -94,20 +94,26 @@ func TestInitRouting(t *testing.T) {
 		name                string
 		args                []string
 		tty, launched, fail bool
+		destination         string
 	}{
-		{"bare terminal", nil, true, true, false},
-		{"bare pipe", nil, false, false, true},
-		{"explicit output at terminal", []string{"--out", "-"}, true, false, false},
-		{"interactive preset", []string{"--interactive", "--preset", "arcturus"}, true, true, false},
-		{"interactive pipe", []string{"--interactive"}, false, false, true},
+		{name: "bare terminal", tty: true, launched: true},
+		{name: "bare pipe", fail: true},
+		{name: "explicit stdout at terminal", args: []string{"-"}, tty: true},
+		{name: "interactive preset and destination", args: []string{"experiment.yaml", "--interactive", "--preset", "arcturus"}, tty: true, launched: true, destination: "experiment.yaml"},
+		{name: "interactive pipe", args: []string{"--interactive"}, fail: true},
+		{name: "interactive stdout", args: []string{"--interactive", "-"}, tty: true, fail: true},
+		{name: "extra positional destination", args: []string{"a.yaml", "b.yaml"}, tty: true, fail: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cache := t.TempDir()
 			launched := false
 			cmd := createInitCommand(http.DefaultClient, &cache, initTerminal{
 				interactive: func(io.Reader, io.Writer) bool { return tc.tty },
-				start: func(_ context.Context, _ experiment.Initializer, _ experiment.Selection, _ string, _ io.Reader, _ io.Writer) error {
+				start: func(_ context.Context, _ experiment.Initializer, _ experiment.Selection, destination string, _ io.Reader, _ io.Writer) error {
 					launched = true
+					if destination != tc.destination {
+						t.Errorf("wizard destination = %q, want %q", destination, tc.destination)
+					}
 					return nil
 				},
 			})
@@ -148,7 +154,7 @@ func TestInitSelectedDatasetsWithRuntimeFlags(t *testing.T) {
 	}
 	writeConfigFixture(t, configPath, data)
 	out := filepath.Join(dir, "run")
-	record := checkRun(t, client, []string{"synth", "--config", configPath, "--cache-dir", service.Datasets.CacheDir, "--workers", "2", "--remote-only", "--out", out}, out, "post_processed")
+	record := checkRun(t, client, []string{"synth", configPath, "--cache-dir", service.Datasets.CacheDir, "--workers", "2", "--remote-only", "--out", out}, out, "post_processed")
 	grid := record.Inputs.Files["grid.moo"]
 	if record.Inputs.DatasetStrategy != "remote-only" || record.Spectrum.StepAngstrom != 0.1 || record.Settings.Workers != 2 ||
 		grid.Dataset != "marcs/grid/barbuy-pfant" || grid.Version != "v1.0.0" || f.FullRequests["grid.moo"] != 0 ||

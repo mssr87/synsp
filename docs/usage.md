@@ -149,19 +149,19 @@ Messages go to stderr in every mode, including when redirected. Successful synth
 Run `./synsp init` in a terminal to choose a starting point, review the dataset pins and scientific settings, and preview YAML before saving. Use `Enter` or `Tab` to advance through fields, `Ctrl+B` to go back a stage, and `Esc` to cancel. The wizard confirms before replacing an existing file.
 
 ```sh
-./synsp init --interactive --preset arcturus
-./synsp init --preset arcturus --out experiment.yaml
-./synsp init --input-dir ./pfant-run --out imported.yaml
-./synsp init --out template.yaml
-./synsp init --preset arcturus --out -
-./synsp synth --config experiment.yaml --out ./run
+./synsp init experiment.yaml --interactive --preset arcturus
+./synsp init experiment.yaml --preset arcturus
+./synsp init imported.yaml --input-dir ./pfant-run
+./synsp init template.yaml
+./synsp init - --preset arcturus
+./synsp synth experiment.yaml --out ./run
 ```
 
-`--out -` sends only YAML to stdout. Non-interactive generation requires `--force` to replace an existing file. A generic template marks the required settings for you to fill in. Preset initialization reads the manifest and the small `main.dat` settings file. Grids and catalogs are loaded during synthesis or an explicit `datasets pull`. Imported settings are decoded with GoFANT, and the PFANT directory reference is rebased relative to the saved YAML file.
+A destination path generates YAML directly. Use `-` to send only YAML to stdout, or add `--interactive` to open the wizard with the destination filled in. Non-interactive generation requires `--force` to replace an existing file. A generic template marks the required settings for you to fill in. Preset initialization reads the manifest and the small `main.dat` settings file. Grids and catalogs are loaded during synthesis or an explicit `datasets pull`. Imported settings are decoded with GoFANT, and the PFANT directory reference is rebased relative to the saved YAML file.
 
 ### Configuration format
 
-`--config` accepts one YAML document with `version: 1`. This example uses the published Arcturus datasets and supplies the scientific settings directly.
+The positional configuration file accepts one YAML document with `version: 1`. This example uses the published Arcturus datasets and supplies the scientific settings directly.
 
 ```yaml
 version: 1
@@ -182,7 +182,7 @@ settings:
 ```
 
 ```sh
-./synsp synth --config arcturus.yaml --out ./native-run
+./synsp synth arcturus.yaml --out ./native-run
 ./synsp synth --preset arcturus --wavelength-start 6060 --wavelength-end 6064 --out ./narrow-run
 ```
 
@@ -193,7 +193,7 @@ The YAML file can select a `preset`, an `input_dir`, or explicit `inputs`. Keys 
 Set the worker count and dataset access at runtime with `--workers`, `--offline`, or `--remote-only`. The defaults are one worker and hybrid access.
 
 - Omit `settings` to read `main.dat` from the selected preset or inputs. Supply a complete `settings` block to replace `main.dat`. SynSP rejects an explicit `main` file combined with native settings.
-- With `--config`, select `preset` or `input_dir` in YAML. Specific input flags override YAML file selections. A CLI grid replacement also displaces the YAML grid index unless you supply `--grid-index`. Use `--version` to override a YAML `preset_version`.
+- When passing a YAML file, select `preset` or `input_dir` in the file itself. Specific input flags override YAML file selections. A CLI grid replacement also displaces the YAML grid index unless you supply `--grid-index`. Use `--version` to override a YAML `preset_version`.
 - Scientific flags apply after loading the base settings. An explicit zero has effect. `--microturbulence` replaces a depth-dependent profile with one uniform velocity. `--gaussian-fwhm 0` disables Gaussian broadening.
 
 | YAML `settings` key | CLI flag | Meaning |
