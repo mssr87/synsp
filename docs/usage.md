@@ -46,7 +46,39 @@ The default cache is the `synsp` directory under the platform’s user cache dir
 - **Offline (`--offline`)** uses the saved resolution and local artifacts. Prepare the complete example with `datasets pull` before going offline.
 - **Remote-only (`--remote-only`)** verifies catalogs, settings, and the companion index in memory and uses HTTP ranges for the MARCS grid. It runs without opening or creating a dataset cache.
 
-Preset synthesis defaults to `v1.0.0`. Pass `--version` to select a different published version. Use the file flags for your own local paths or remote URLs.
+Preset synthesis defaults to `v1.0.0`. Pass `--version` to select a different published version.
+
+#### Override preset files
+
+File flags replace the corresponding preset inputs. For example, keep the Arcturus datasets and provide your own PFANT run settings.
+
+```sh
+./synsp synth --preset arcturus --main ./custom-main.dat --out ./custom-run
+```
+
+Supply `--abundances` and `--dissociation` together when replacing composition tables. Use a pair prepared for the same composition. `--molecule-list` replaces the preset molecular catalog and resolves entries relative to the list’s path or URL. A custom `--grid` uses your grid, with an optional explicit `--grid-index` for an HTTP(S) grid. `--offline` requires local overrides and `--remote-only` requires HTTP(S) overrides. Use `--input-dir` as a separate way to select a PFANT setup.
+
+#### Arcturus smoke check
+
+Run this from the repository with a Go-built `./synsp` and `jq`. A fresh cache exercises automatic input downloads and indexed MARCS access. The published `main.dat` requests 6059–6065 Å at 0.02 Å with 0.12 Å Gaussian broadening. The resulting CSV has 281 post-processed samples spanning approximately 6059.2–6064.8 Å.
+
+```sh
+smoke=$(mktemp -d)
+./synsp --cache-dir "$smoke/cache" synth --preset arcturus --out "$smoke/run"
+jq -e '.inputs.preset == {key:"examples/arcturus", version:"v1.0.0"} and
+       .settings.start_angstrom == 6059 and .settings.end_angstrom == 6065 and
+       .settings.step_angstrom == 0.02 and .spectrum.gaussian_fwhm_angstrom == 0.12 and
+       .spectrum.processing == "post_processed" and .spectrum.samples == 281' "$smoke/run/run.json"
+test "$(wc -l < "$smoke/run/spectrum.csv")" -eq 282
+```
+
+To check offline equivalence, prepare the complete cache, including the approximately 253 MB grid, and compare the spectra.
+
+```sh
+./synsp --cache-dir "$smoke/cache" datasets pull examples/arcturus@v1.0.0
+./synsp --cache-dir "$smoke/cache" synth --preset arcturus --offline --out "$smoke/offline"
+cmp "$smoke/run/spectrum.csv" "$smoke/offline/spectrum.csv"
+```
 
 ## Synthesis with PFANT files
 
@@ -115,10 +147,10 @@ Messages go to stderr in every mode, including when redirected. Successful synth
 Choose a new output directory under an existing parent. SynSP publishes the bundle after synthesis and writing both files succeed. An existing output path is an error.
 
 - `spectrum.csv` contains wavelength in angstroms, the emergent spectrum, the continuum, and dimensionless normalized flux. The absolute columns use unscaled cgs values per hertz. The CSV contains the broadened spectrum when enabled, or the raw spectrum otherwise.
-- `run.json` records the run settings, sampling and units, flux geometry, selected MARCS models, software versions, and input provenance. For an example run it includes the dataset strategy, preset version, and exact dataset versions. It identifies files selected through explicit overrides.
+- `run.json` records the run settings, sampling and units, flux geometry, selected MARCS models, software versions, warnings, and input provenance. For an example run it includes the dataset strategy, preset version, and exact dataset versions. `inputs.files` identifies the files used. `inputs.preset_overrides`, when present, maps each replaced preset input to its original dataset identity, expected digest, and replacement entry in `inputs.files`. A displaced grid index has no replacement entry when the custom grid is opened without an index.
 
-Schema version 2 replaces `verified_sha256` with `sha256` for the computed digest of a fully read file. When a manifest supplies a digest, `expected_sha256` gives that reference and `checksum_status` is `verified` after a match. A range-read grid records its URL, observed size, and strong ETag under `grid.moo`. For a manifest-pinned grid read by ranges, `checksum_status` is `not_checked` and `sha256` is omitted. If an index was used, `inputs.files["grid.moo.index"]` records its identity and digest. URL provenance omits user information, query strings, and fragments.
+In schema version 1, `sha256` records the computed digest of a fully read file. When a manifest supplies a digest, `expected_sha256` gives that reference and `checksum_status` is `verified` after a match. A range-read grid records its URL, observed size, and strong ETag under `grid.moo`. For a manifest-pinned grid read by ranges, `checksum_status` is `not_checked` and `sha256` is omitted. If an index was used, `inputs.files["grid.moo.index"]` records its identity and digest. URL provenance omits user information, query strings, and fragments.
 
-The tests exercise synthesis with small, synthetic PFANT inputs and in-process HTTP responses. For a live smoke check, supply a downloaded PFANT setup such as Arcturus, with a local or remotely hosted MARCS grid.
+The tests exercise synthesis with small, synthetic PFANT inputs and in-process HTTP responses.
 
 SynSP is distributed under the GNU GPL. Consult GoFANT’s [dataset provenance and upstream attribution](https://github.com/mssr87/gofant/blob/v0.1.0/docs/datasets.md) for the individual datasets.

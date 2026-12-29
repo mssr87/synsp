@@ -78,9 +78,11 @@ Use --input-dir for standard PFANT filenames, or supply every required file
 explicitly. File flags override the directory defaults and accept local paths
 or HTTP(S) URLs. Remote grids require byte ranges and a strong ETag.
 Use --grid-index with a remote grid URL to load a trusted companion index.
-Use --preset and --version for a manifest-pinned PFANT setup. To run offline,
-prepare the setup with datasets pull, then use --offline. Use --remote-only
-to load remote inputs without opening a persistent dataset cache.
+Use --preset and --version for a manifest-pinned PFANT setup. File flags
+also override preset inputs. With a preset, supply --abundances and
+--dissociation together. To run offline, prepare the setup with datasets
+pull, then use --offline. Use --remote-only to load remote inputs without
+opening a persistent dataset cache.
 
 Supply --molecules for a single catalog or --molecule-list for a list.
 List entries resolve relative to --input-dir when supplied, or relative to
@@ -92,12 +94,16 @@ Normalized flux is dimensionless. A positive FWHM in main.dat enables Gaussian
 broadening in angstroms, and the CSV uses the processed spectrum when enabled.
 The metadata records whether the absolute columns are disk-integrated flux
 or specific intensity at a disk position.`,
-		Example: `  synsp synth --input-dir ./pfant-run --out ./run
+		Example: `  synsp synth --preset arcturus --out ./run
+  synsp synth --input-dir ./pfant-run --out ./local-run
   synsp synth -i ./pfant-run -g https://example.org/grid.moo -a ./custom-abonds.dat -o ./custom-run`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if cmd.Flags().Changed("preset") && req.preset == "" {
 				return errors.New("--preset requires a name")
+			}
+			if cmd.Flags().Changed("input-dir") && req.preset != "" {
+				return errors.New("choose either --preset or --input-dir")
 			}
 			if cmd.Flags().Changed("version") && (req.preset == "" || req.version == "") {
 				return errors.New("--version requires a nonempty version and --preset")
@@ -157,11 +163,8 @@ func (r request) validate(files []fileOption) error {
 	case r.gridIndex != "" && !isHTTP(r.overrides["grid.moo"]):
 		return errors.New("--grid-index requires a direct HTTP(S) --grid URL")
 	}
-	if r.preset != "" {
-		if r.inputDir != "" || len(r.overrides) != 0 {
-			return errors.New("--preset conflicts with --input-dir and file overrides")
-		}
-		return nil
+	if r.preset != "" && (r.overrides["abonds.dat"] != "") != (r.overrides["dissoc.dat"] != "") {
+		return errors.New("with --preset, supply --abundances and --dissociation together")
 	}
 	if r.offline {
 		for _, file := range files {
@@ -180,7 +183,7 @@ func (r request) validate(files []fileOption) error {
 			}
 		}
 	}
-	if r.inputDir != "" {
+	if r.inputDir != "" || r.preset != "" {
 		return nil
 	}
 	var missing []string

@@ -337,7 +337,7 @@ func checkRun(t *testing.T, client *http.Client, args []string, out, processing 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if run.SchemaVersion != 2 || run.Spectrum.Processing != processing ||
+	if run.SchemaVersion != 1 || run.Spectrum.Processing != processing ||
 		run.Spectrum.Samples < 2 || run.Spectrum.Samples != len(rows)-1 ||
 		strings.Join(rows[0], ",") != "wavelength_angstrom,spectrum,continuum,normalized_flux" {
 		t.Fatalf("unexpected spectrum metadata/CSV: %+v", run.Spectrum)

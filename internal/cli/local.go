@@ -32,20 +32,8 @@ func openInputs(ctx context.Context, client *http.Client, req request, report ru
 			return runSource{}, fmt.Errorf("open PFANT input directory: %w", err)
 		}
 	}
-	var source runSource
-	gridOverride := req.overrides["grid.moo"]
 	files := make(map[string]inputRecord)
-	gridStarted := time.Now()
-	if isHTTP(gridOverride) {
-		report.detailf("Preparing remote atmosphere grid (grid.moo)")
-		source.grid, err = openHTTPGrid(ctx, client, gridOverride, req.gridIndex, files)
-	} else {
-		report.detailf("Reading local atmosphere grid (grid.moo)")
-		var gridRecord inputRecord
-		source, gridRecord, err = openLocalGrid(ctx, root, gridOverride)
-		gridRecord.Override = gridOverride != ""
-		files["grid.moo"] = gridRecord
-	}
+	source, err := openSelectedGrid(ctx, client, root, req, report, files)
 	if err != nil {
 		if root != nil {
 			err = errors.Join(err, root.Close())
@@ -61,11 +49,37 @@ func openInputs(ctx context.Context, client *http.Client, req request, report ru
 			return errors.Join(closeGrid(), root.Close())
 		}
 	}
-	report.detailf("Prepared grid.moo in %s", time.Since(gridStarted).Round(time.Millisecond))
 	source.record = sourceRecord{InputDir: inputDir, Files: files}
+	source.open = pfantOpener(ctx, client, root, req, report, files, nil)
+	return source, nil
+}
+
+func openSelectedGrid(ctx context.Context, client *http.Client, root *os.Root, req request, report runReport, files map[string]inputRecord) (runSource, error) {
+	var source runSource
+	var err error
+	address := req.overrides["grid.moo"]
+	started := time.Now()
+	if isHTTP(address) {
+		report.detailf("Preparing remote atmosphere grid (grid.moo)")
+		source.grid, err = openHTTPGrid(ctx, client, address, req.gridIndex, files)
+	} else {
+		report.detailf("Reading local atmosphere grid (grid.moo)")
+		var record inputRecord
+		source, record, err = openLocalGrid(ctx, root, address)
+		record.Override = address != ""
+		files["grid.moo"] = record
+	}
+	if err == nil {
+		report.detailf("Prepared grid.moo in %s", time.Since(started).Round(time.Millisecond))
+	}
+	return source, err
+}
+
+// Reuse explicit file and molecular-list handling for both input workflows.
+func pfantOpener(ctx context.Context, client *http.Client, root *os.Root, req request, report runReport, files map[string]inputRecord, pinned func(string) (io.ReadCloser, error)) func(string) (io.ReadCloser, error) {
 	var list *moleculeListReader
 	remoteListKeys := make(map[string]string)
-	source.open = func(name string) (io.ReadCloser, error) {
+	return func(name string) (io.ReadCloser, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -101,6 +115,9 @@ func openInputs(ctx context.Context, client *http.Client, req request, report ru
 			if name == "mollist.dat" && req.overrides["molecules.dat"] != "" {
 				return nil, fs.ErrNotExist
 			}
+			if override == "" && pinned != nil {
+				return pinned(name)
+			}
 			if isHTTP(override) {
 				report.detailf("Downloading %s", name)
 			}
@@ -128,7 +145,6 @@ func openInputs(ctx context.Context, client *http.Client, req request, report ru
 		}
 		return io.NopCloser(reader), nil
 	}
-	return source, nil
 }
 
 type moleculeListReader struct {

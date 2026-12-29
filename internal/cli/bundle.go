@@ -58,9 +58,10 @@ type runRecord struct {
 	ModelIndices  [8]int         `json:"model_indices_zero_based"`
 	OutsideGrid   bool           `json:"outside_grid"`
 	Spectrum      outputRecord   `json:"spectrum"`
+	Warnings      []string       `json:"warnings"`
 }
 
-func writeBundle(ctx context.Context, out string, source sourceRecord, options gofant.RunOptions, result gofant.Result) error {
+func writeBundle(ctx context.Context, out string, source sourceRecord, options gofant.RunOptions, result gofant.Result, warnings []string) error {
 	wavelengths, flux, continuum, normalized := result.Spectrum.WavelengthsAngstrom, result.Spectrum.Flux, result.Spectrum.Continuum, result.Spectrum.Normalized
 	densityUnit := "Hz"
 	output := outputRecord{
@@ -92,7 +93,7 @@ func writeBundle(ctx context.Context, out string, source sourceRecord, options g
 	output.Samples = n
 	output.FirstAngstrom, output.LastAngstrom = wavelengths[0], wavelengths[n-1]
 	record := runRecord{
-		SchemaVersion: 2, Inputs: source, Spectrum: output,
+		SchemaVersion: 1, Inputs: source, Spectrum: output, Warnings: warnings,
 		ModelIndices: result.Selection.Indices, OutsideGrid: result.Selection.Outside,
 		Settings: settingsRecord{
 			EffectiveTemperatureK: options.Target.TemperatureK,

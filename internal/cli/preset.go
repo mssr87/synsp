@@ -30,7 +30,7 @@ func openPresetInputs(ctx context.Context, client *http.Client, req request, rep
 	var err error
 	strategy := "remote-only"
 	open := func(a resolvedArtifact) (io.ReadCloser, inputRecord, error) {
-		report.detailf("Reading remote %s", a.datasetID)
+		report.statusf("Downloading %s", a.datasetID)
 		return openRemoteArtifact(ctx, client, a)
 	}
 	if !req.remoteOnly {
@@ -51,6 +51,7 @@ func openPresetInputs(ctx context.Context, client *http.Client, req request, rep
 	}
 	if req.offline {
 		strategy = "offline"
+		report.statusf("Resolving cached %s", id)
 		resolution, err = cache.readResolution(ctx, resolutionPath(id))
 		if err != nil {
 			return runSource{}, fmt.Errorf("open saved resolution for %s (prepare it with datasets pull): %w", id, err)
@@ -84,18 +85,20 @@ func openPresetInputs(ctx context.Context, client *http.Client, req request, rep
 	}
 	var source runSource
 	grid := preset.Files["grid.moo"]
-	if !req.remoteOnly {
-		source, err = cache.openCachedGrid(ctx, grid, req.offline, files)
-		if err != nil {
-			return runSource{}, err
+	if req.overrides["grid.moo"] != "" {
+		report.statusf("Preparing explicit atmosphere grid")
+		source, err = openSelectedGrid(ctx, client, nil, req, report, files)
+	} else {
+		if !req.remoteOnly {
+			source, err = cache.openCachedGrid(ctx, grid, req.offline, files)
+		}
+		if err == nil && source.grid == nil {
+			report.statusf("Preparing remote atmosphere grid (%s)", grid.datasetID)
+			source.grid, err = openPresetGridRanges(ctx, client, grid, files, open)
 		}
 	}
-	if source.grid == nil {
-		report.statusf("Preparing remote atmosphere grid (%s)", grid.datasetID)
-		source.grid, err = openPresetGridRanges(ctx, client, grid, files, open)
-		if err != nil {
-			return runSource{}, err
-		}
+	if err != nil {
+		return runSource{}, err
 	}
 
 	if closeCache != nil {
@@ -118,8 +121,8 @@ func openPresetInputs(ctx context.Context, client *http.Client, req request, rep
 			return cache.saveResolution(ctx, resolution)
 		}
 	}
-	source.record = sourceRecord{Preset: &id, DatasetStrategy: strategy, Files: files}
-	source.open = func(name string) (io.ReadCloser, error) {
+	source.record = sourceRecord{Preset: &id, DatasetStrategy: strategy, Files: files, PresetOverrides: presetOverrides(req, preset)}
+	source.open = pfantOpener(ctx, client, nil, req, report, files, func(name string) (io.ReadCloser, error) {
 		artifact, ok := preset.Files[name]
 		if !ok {
 			// GoFANT probes mollist.dat before opening the catalog.
@@ -135,9 +138,34 @@ func openPresetInputs(ctx context.Context, client *http.Client, req request, rep
 		}
 		files[name] = record
 		return file, nil
-	}
+	})
 	ready = true
 	return source, nil
+}
+
+func presetOverrides(req request, preset presetResolution) map[string]presetOverride {
+	if len(req.overrides) == 0 {
+		return nil
+	}
+	overrides := make(map[string]presetOverride)
+	for replacement := range req.overrides {
+		original := replacement
+		if replacement == "mollist.dat" {
+			original = "molecules.dat"
+		}
+		pin := preset.Files[original]
+		overrides[original] = presetOverride{pin.datasetID, pin.SHA256, replacement}
+	}
+	if req.overrides["grid.moo"] != "" {
+		if index, declared := preset.Files["grid.moo"].index(); declared {
+			replacement := ""
+			if req.gridIndex != "" {
+				replacement = "grid.moo.index"
+			}
+			overrides["grid.moo.index"] = presetOverride{index.datasetID, index.SHA256, replacement}
+		}
+	}
+	return overrides
 }
 
 func (c datasetCache) openCachedGrid(ctx context.Context, artifact resolvedArtifact, offline bool, files map[string]inputRecord) (runSource, error) {
@@ -148,7 +176,7 @@ func (c datasetCache) openCachedGrid(ctx context.Context, artifact resolvedArtif
 		}
 		return runSource{}, fmt.Errorf("cached grid %s: %w", artifact.datasetID, err)
 	}
-	c.report.detailf("Preparing cached atmosphere grid (%s)", artifact.datasetID)
+	c.report.statusf("Preparing cached atmosphere grid (%s)", artifact.datasetID)
 	info, err := file.Stat()
 	if err != nil {
 		file.Close()

@@ -12,7 +12,7 @@ go build -o synsp ./cmd/synsp
 
 ## Quick start
 
-Run the published Arcturus example. SynSP retrieves the inputs and writes `spectrum.csv` and `run.json` to the new output directory.
+Run Arcturus with its pinned `v1.0.0` preset. SynSP retrieves the inputs and writes `spectrum.csv` and `run.json` to the new output directory.
 
 ```sh
 ./synsp synth --preset arcturus --out ./arcturus-run

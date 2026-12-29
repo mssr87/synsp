@@ -29,11 +29,18 @@ type inputRecord struct {
 }
 
 type sourceRecord struct {
-	DatasetStrategy string                 `json:"dataset_strategy,omitempty"`
-	Mode            string                 `json:"mode"`
-	InputDir        string                 `json:"input_dir,omitempty"`
-	Preset          *datasetID             `json:"preset,omitempty"`
-	Files           map[string]inputRecord `json:"files"`
+	DatasetStrategy string                    `json:"dataset_strategy,omitempty"`
+	Mode            string                    `json:"mode"`
+	InputDir        string                    `json:"input_dir,omitempty"`
+	Preset          *datasetID                `json:"preset,omitempty"`
+	Files           map[string]inputRecord    `json:"files"`
+	PresetOverrides map[string]presetOverride `json:"preset_overrides,omitempty"`
+}
+
+type presetOverride struct {
+	datasetID
+	ExpectedSHA256  string `json:"expected_sha256"`
+	ReplacementFile string `json:"replacement_file,omitempty"`
 }
 
 type runSource struct {
@@ -105,10 +112,11 @@ func synthesize(ctx context.Context, req request, report runReport, client *http
 			return err
 		}
 	}
-	if result.Selection.Outside {
-		fmt.Fprintf(report.stderr, "synsp: warning: atmosphere selection used a grid endpoint for an out-of-range target (model indices: %v)\n", result.Selection.Indices)
+	warnings := runWarnings(result)
+	for _, warning := range warnings {
+		fmt.Fprintf(report.stderr, "synsp: warning: %s\n", warning)
 	}
-	if err := writeBundle(ctx, req.out, source.record, options, result); err != nil {
+	if err := writeBundle(ctx, req.out, source.record, options, result, warnings); err != nil {
 		return err
 	}
 	if !report.quiet {
@@ -119,6 +127,13 @@ func synthesize(ctx context.Context, req request, report runReport, client *http
 		report.statusf("Wrote %d samples to %s (%s)", samples, req.out, time.Since(started).Round(time.Millisecond))
 	}
 	return nil
+}
+
+func runWarnings(result gofant.Result) []string {
+	if result.Selection.Outside {
+		return []string{fmt.Sprintf("atmosphere selection used a grid endpoint for an out-of-range target (model indices: %v)", result.Selection.Indices)}
+	}
+	return []string{}
 }
 
 func outputAvailable(path string) error {
