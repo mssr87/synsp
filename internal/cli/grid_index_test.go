@@ -114,11 +114,11 @@ func TestSynthesisWithGridIndex(t *testing.T) {
 				t.Fatalf("index eliminated %d grid requests, want %d", removed, models)
 			}
 			gridRecord := result.Inputs.Files["grid.moo"]
-			if gridRecord.ETag != gridIndexETag || gridRecord.SizeBytes != int64(len(grid)) || gridRecord.URL != mode.grid || gridRecord.SHA256 != "" || gridRecord.VerifiedSHA256 != "" {
+			if gridRecord.ETag != gridIndexETag || gridRecord.SizeBytes != int64(len(grid)) || gridRecord.URL != mode.grid || gridRecord.SHA256 != "" {
 				t.Fatalf("unexpected grid provenance: %+v", gridRecord)
 			}
 			if !hasIndex || provenance.Path+provenance.URL != mode.index || provenance.SHA256 != checksum(index) ||
-				provenance.SizeBytes != int64(len(index)) || !provenance.Override || provenance.ExpectedSHA256 != "" || provenance.VerifiedSHA256 != "" {
+				provenance.SizeBytes != int64(len(index)) || !provenance.Override || provenance.ExpectedSHA256 != "" {
 				t.Fatalf("unexpected index provenance: %+v", provenance)
 			}
 		})
@@ -184,38 +184,5 @@ func TestSynthesisCancelsGridIndexDownload(t *testing.T) {
 	}
 	if _, err := os.Stat(out); !os.IsNotExist(err) {
 		t.Fatalf("canceled run left an output path: %v", err)
-	}
-}
-
-func TestManifestGridIndexIdentity(t *testing.T) {
-	grid := testGrid(t)
-	index := makeGridIndex(t, grid, gridIndexETag)
-	mux := http.NewServeMux()
-	mux.HandleFunc("/grid.moo", func(w http.ResponseWriter, r *http.Request) { serveIndexGrid(w, r, grid) })
-	mux.HandleFunc("/index", func(w http.ResponseWriter, _ *http.Request) { w.Write(index) })
-	client := &http.Client{Transport: testTransport(mux.ServeHTTP)}
-	for _, tc := range []struct {
-		name      string
-		identity  indexIdentity
-		wantError string
-	}{
-		{"match", indexIdentity{int64(len(index)), checksum(index)}, ""},
-		{"size mismatch", indexIdentity{int64(len(index)) + 1, checksum(index)}, "index size differs"},
-		{"digest mismatch", indexIdentity{int64(len(index)), checksum(grid)}, "index SHA-256 differs"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			files := make(map[string]inputRecord)
-			source := gridIndexSource{location: gridIndexTestURL + "/index", expected: &tc.identity}
-			_, err := openHTTPGrid(t.Context(), client, gridIndexTestURL+"/grid.moo", source, files)
-			if tc.wantError != "" {
-				if err == nil || !strings.Contains(err.Error(), tc.wantError) {
-					t.Fatalf("error = %v, want %q", err, tc.wantError)
-				}
-				return
-			}
-			if record := files["grid.moo.index"]; err != nil || record.ExpectedSHA256 != checksum(index) || record.SHA256 != record.ExpectedSHA256 || record.Override {
-				t.Fatalf("verified index provenance = %+v, error = %v", record, err)
-			}
-		})
 	}
 }

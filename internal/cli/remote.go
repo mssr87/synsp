@@ -3,14 +3,13 @@
 package cli
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 
 	"github.com/mssr87/gofant/httpio"
@@ -22,23 +21,35 @@ func isHTTP(address string) bool {
 	return ok && (strings.EqualFold(scheme, "http") || strings.EqualFold(scheme, "https"))
 }
 
-type gridIndexSource struct {
-	location string
-	expected *indexIdentity // From a manifest declaration when using a managed grid.
+func publicURL(address string) string {
+	parsed, err := url.Parse(address)
+	if err != nil {
+		return ""
+	}
+	parsed.User = nil
+	parsed.RawQuery, parsed.Fragment, parsed.RawFragment = "", "", ""
+	parsed.ForceQuery = false
+	return parsed.String()
 }
 
-type indexIdentity struct {
-	size   int64
-	sha256 string
-}
+// HTTP and catalog errors may include signed absolute or relative URLs.
+var diagnosticURL = regexp.MustCompile(`(?i)https?://[^\s"'<>]+|[^\s"'()<>]+\?[^\s"'()<>]*`)
 
-func openHTTPGrid(ctx context.Context, client *http.Client, address string, index gridIndexSource, files map[string]inputRecord) (*pfantio.MOOGrid, error) {
+func openGridRanges(ctx context.Context, client *http.Client, address string) (*httpio.RangeReader, error) {
 	ranges, err := httpio.OpenRange(ctx, client, address)
 	if err != nil {
 		return nil, fmt.Errorf("open remote MARCS grid (requires HTTP byte ranges and a strong ETag): %w", err)
 	}
+	return ranges, nil
+}
+
+func openHTTPGrid(ctx context.Context, client *http.Client, address, index string, files map[string]inputRecord) (*pfantio.MOOGrid, error) {
+	ranges, err := openGridRanges(ctx, client, address)
+	if err != nil {
+		return nil, err
+	}
 	files["grid.moo"] = inputRecord{URL: address, SizeBytes: ranges.Size(), ETag: ranges.ETag(), Override: true}
-	if index.location != "" || index.expected != nil {
+	if index != "" {
 		grid, indexRecord, err := readIndexedGrid(ctx, client, ranges, index)
 		if err != nil {
 			return nil, fmt.Errorf("remote MARCS grid header index: %w", err)
@@ -46,6 +57,10 @@ func openHTTPGrid(ctx context.Context, client *http.Client, address string, inde
 		files["grid.moo.index"] = indexRecord
 		return grid, nil
 	}
+	return readRemoteGrid(ranges)
+}
+
+func readRemoteGrid(ranges *httpio.RangeReader) (*pfantio.MOOGrid, error) {
 	grid, err := pfantio.ReadMOOGrid(ranges, ranges.Size())
 	if err != nil {
 		return nil, fmt.Errorf("read remote MARCS grid: %w", err)
@@ -53,14 +68,7 @@ func openHTTPGrid(ctx context.Context, client *http.Client, address string, inde
 	return grid, nil
 }
 
-func readIndexedGrid(ctx context.Context, client *http.Client, ranges *httpio.RangeReader, source gridIndexSource) (*pfantio.MOOGrid, inputRecord, error) {
-	address, expected := source.location, source.expected
-	if expected != nil {
-		digest, err := hex.DecodeString(expected.sha256)
-		if !isHTTP(address) || expected.size <= 0 || expected.size >= ranges.Size() || err != nil || len(digest) != sha256.Size {
-			return nil, inputRecord{}, fmt.Errorf("invalid manifest header index URL, size, or SHA-256")
-		}
-	}
+func readIndexedGrid(ctx context.Context, client *http.Client, ranges *httpio.RangeReader, address string) (*pfantio.MOOGrid, inputRecord, error) {
 	var body io.ReadCloser
 	var record inputRecord
 	if isHTTP(address) {
@@ -85,36 +93,16 @@ func readIndexedGrid(ctx context.Context, client *http.Client, ranges *httpio.Ra
 		}
 		body, record.Path = file, path
 	}
-	record.Override = expected == nil
-	var index io.Reader = contextReader{ctx, body}
+	record.Override = true
 	var counter byteCounter
 	digest := sha256.New()
-	if expected != nil {
-		data, err := io.ReadAll(io.LimitReader(index, expected.size+1))
-		if err != nil {
-			return nil, record, err
-		}
-		record.SizeBytes = int64(len(data))
-		if record.SizeBytes != expected.size {
-			return nil, record, fmt.Errorf("index size differs from manifest size %d", expected.size)
-		}
-		record.SHA256 = fmt.Sprintf("%x", sha256.Sum256(data))
-		record.ExpectedSHA256 = expected.sha256
-		if !strings.EqualFold(record.SHA256, record.ExpectedSHA256) {
-			return nil, record, fmt.Errorf("index SHA-256 differs from manifest (got %s, expected %s)", record.SHA256, record.ExpectedSHA256)
-		}
-		index = contextReader{ctx, bytes.NewReader(data)}
-	} else {
-		index = io.TeeReader(index, io.MultiWriter(digest, &counter))
-	}
+	index := io.TeeReader(contextReader{ctx, body}, io.MultiWriter(digest, &counter))
 	grid, err := pfantio.ReadMOOGridWithIndex(ranges, ranges.Size(), ranges.ETag(), index)
 	if err != nil {
 		return nil, record, err
 	}
-	if expected == nil {
-		record.SHA256 = fmt.Sprintf("%x", digest.Sum(nil))
-		record.SizeBytes = int64(counter)
-	}
+	record.SHA256 = fmt.Sprintf("%x", digest.Sum(nil))
+	record.SizeBytes = int64(counter)
 	return grid, record, ctx.Err()
 }
 
@@ -136,7 +124,7 @@ func openHTTPInput(ctx context.Context, client *http.Client, address string) (io
 	}
 	if response.StatusCode != http.StatusOK {
 		response.Body.Close()
-		return nil, inputRecord{}, fmt.Errorf("GET %s: %s", address, response.Status)
+		return nil, inputRecord{}, fmt.Errorf("GET %s: HTTP status %d", publicURL(address), response.StatusCode)
 	}
 	record := inputRecord{URL: address, ETag: response.Header.Get("ETag")}
 	if response.Request != nil && response.Request.URL.String() != address {

@@ -38,7 +38,7 @@ func openInputs(ctx context.Context, client *http.Client, req request, report ru
 	gridStarted := time.Now()
 	if isHTTP(gridOverride) {
 		report.detailf("Preparing remote atmosphere grid (grid.moo)")
-		source.grid, err = openHTTPGrid(ctx, client, gridOverride, gridIndexSource{location: req.gridIndex}, files)
+		source.grid, err = openHTTPGrid(ctx, client, gridOverride, req.gridIndex, files)
 	} else {
 		report.detailf("Reading local atmosphere grid (grid.moo)")
 		var gridRecord inputRecord
@@ -64,11 +64,13 @@ func openInputs(ctx context.Context, client *http.Client, req request, report ru
 	report.detailf("Prepared grid.moo in %s", time.Since(gridStarted).Round(time.Millisecond))
 	source.record = sourceRecord{InputDir: inputDir, Files: files}
 	var list *moleculeListReader
+	remoteListKeys := make(map[string]string)
 	source.open = func(name string) (io.ReadCloser, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		key := name
+		label := name
 		override := req.overrides[name]
 		started := time.Now()
 		var data []byte
@@ -82,7 +84,17 @@ func openInputs(ctx context.Context, client *http.Client, req request, report ru
 			}
 			override = ""
 			if root == nil && files["mollist.dat"].URL != "" {
-				report.detailf("Downloading molecular catalog %q", name)
+				label = publicURL(name)
+				key = remoteListKeys[name]
+				if key == "" {
+					base := "mollist.dat:" + label
+					key = base
+					for suffix := 2; files[key].URL != ""; suffix++ {
+						key = fmt.Sprintf("%s#%d", base, suffix)
+					}
+					remoteListKeys[name] = key
+				}
+				report.detailf("Downloading molecular catalog %q", label)
 			}
 			data, record, err = readListEntry(ctx, client, root, files["mollist.dat"], name)
 		} else {
@@ -102,13 +114,13 @@ func openInputs(ctx context.Context, client *http.Client, req request, report ru
 			return nil, err
 		}
 		record.SizeBytes = int64(len(data))
-		record.VerifiedSHA256 = fmt.Sprintf("%x", sha256.Sum256(data))
+		record.SHA256 = fmt.Sprintf("%x", sha256.Sum256(data))
 		record.Override = override != ""
 		if previous, ok := files[key]; ok && previous != record {
-			return nil, fmt.Errorf("PFANT input %q changed during loading", name)
+			return nil, fmt.Errorf("PFANT input %q changed during loading", label)
 		}
 		files[key] = record
-		report.detailf("Read %q (%d bytes) in %s", name, record.SizeBytes, time.Since(started).Round(time.Millisecond))
+		report.detailf("Read %q (%d bytes) in %s", label, record.SizeBytes, time.Since(started).Round(time.Millisecond))
 		reader := bytes.NewReader(data)
 		if name == "mollist.dat" && !listEntry {
 			list = &moleculeListReader{Reader: reader}
@@ -199,9 +211,9 @@ func openLocalGrid(ctx context.Context, root *os.Root, override string) (runSour
 	if !info.Mode().IsRegular() {
 		return runSource{}, inputRecord{}, fmt.Errorf("MARCS grid %q must be a regular file", gridPath)
 	}
-	grid, err := pfantio.ReadMOOGrid(file, info.Size())
+	source, err := prepareLocalGrid(file, info, gridPath)
 	if err != nil {
-		return runSource{}, inputRecord{}, fmt.Errorf("read MARCS grid: %w", err)
+		return runSource{}, inputRecord{}, err
 	}
 	digest := sha256.New()
 	n, err := io.Copy(digest, contextReader{ctx, io.NewSectionReader(file, 0, info.Size())})
@@ -211,8 +223,16 @@ func openLocalGrid(ctx context.Context, root *os.Root, override string) (runSour
 	if n != info.Size() {
 		return runSource{}, inputRecord{}, fmt.Errorf("MARCS grid %q changed while reading", gridPath)
 	}
-	record := inputRecord{Path: gridPath, SizeBytes: n, VerifiedSHA256: fmt.Sprintf("%x", digest.Sum(nil))}
+	record := inputRecord{Path: gridPath, SizeBytes: n, SHA256: fmt.Sprintf("%x", digest.Sum(nil))}
 	opened = true
+	return source, record, nil
+}
+
+func prepareLocalGrid(file *os.File, info fs.FileInfo, path string) (runSource, error) {
+	grid, err := pfantio.ReadMOOGrid(file, info.Size())
+	if err != nil {
+		return runSource{}, fmt.Errorf("read MARCS grid: %w", err)
+	}
 	return runSource{
 		grid: grid, close: file.Close,
 		check: func() error {
@@ -221,11 +241,11 @@ func openLocalGrid(ctx context.Context, root *os.Root, override string) (runSour
 				return err
 			}
 			if current.Size() != info.Size() || !current.ModTime().Equal(info.ModTime()) {
-				return fmt.Errorf("MARCS grid %q changed during synthesis", gridPath)
+				return fmt.Errorf("MARCS grid %q changed during synthesis", path)
 			}
 			return nil
 		},
-	}, record, nil
+	}, nil
 }
 
 type contextReader struct {

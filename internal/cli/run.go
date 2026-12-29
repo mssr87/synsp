@@ -19,17 +19,21 @@ type inputRecord struct {
 	URL            string `json:"url,omitempty"`
 	ResolvedURL    string `json:"resolved_url,omitempty"`
 	SizeBytes      int64  `json:"size_bytes"`
-	VerifiedSHA256 string `json:"verified_sha256,omitempty"`
 	SHA256         string `json:"sha256,omitempty"`
 	ExpectedSHA256 string `json:"expected_sha256,omitempty"`
+	ChecksumStatus string `json:"checksum_status,omitempty"`
+	Dataset        string `json:"dataset,omitempty"`
+	Version        string `json:"version,omitempty"`
 	ETag           string `json:"etag,omitempty"`
 	Override       bool   `json:"override,omitempty"`
 }
 
 type sourceRecord struct {
-	Mode     string                 `json:"mode"`
-	InputDir string                 `json:"input_dir,omitempty"`
-	Files    map[string]inputRecord `json:"files"`
+	DatasetStrategy string                 `json:"dataset_strategy,omitempty"`
+	Mode            string                 `json:"mode"`
+	InputDir        string                 `json:"input_dir,omitempty"`
+	Preset          *datasetID             `json:"preset,omitempty"`
+	Files           map[string]inputRecord `json:"files"`
 }
 
 type runSource struct {
@@ -46,7 +50,13 @@ func synthesize(ctx context.Context, req request, report runReport, client *http
 	}
 	started := time.Now()
 	report.statusf("Loading PFANT inputs")
-	source, err := openInputs(ctx, client, req, report)
+	var source runSource
+	var err error
+	if req.preset != "" {
+		source, err = openPresetInputs(ctx, client, req, report)
+	} else {
+		source, err = openInputs(ctx, client, req, report)
+	}
 	if err != nil {
 		return err
 	}
@@ -65,7 +75,7 @@ func synthesize(ctx context.Context, req request, report runReport, client *http
 	var local, remote bool
 	for _, file := range source.record.Files {
 		local = local || file.Path != ""
-		remote = remote || file.URL != ""
+		remote = remote || (file.URL != "" && file.Path == "")
 	}
 	switch {
 	case local && remote:

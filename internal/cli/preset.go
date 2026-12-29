@@ -1,0 +1,209 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+package cli
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"net/http"
+	"strings"
+
+	"github.com/mssr87/gofant/pfantio"
+)
+
+func openPresetInputs(ctx context.Context, client *http.Client, req request, report runReport) (runSource, error) {
+	id := datasetID{"examples/" + strings.TrimPrefix(req.preset, "examples/"), req.version}
+	var cache datasetCache
+	var closeCache func() error
+	ready := false
+	defer func() {
+		if !ready && closeCache != nil {
+			closeCache()
+		}
+	}()
+
+	var resolution datasetResolution
+	var err error
+	strategy := "remote-only"
+	open := func(a resolvedArtifact) (io.ReadCloser, inputRecord, error) {
+		report.detailf("Reading remote %s", a.datasetID)
+		return openRemoteArtifact(ctx, client, a)
+	}
+	if !req.remoteOnly {
+		cache, err = openDatasetCache(req.cacheDir, client, report, !req.offline)
+		if err != nil {
+			return runSource{}, err
+		}
+		lock, err := cache.lock(ctx, false)
+		if err != nil {
+			cache.root.Close()
+			return runSource{}, err
+		}
+		closeCache = func() error { return errors.Join(lock.Close(), cache.root.Close()) }
+		strategy = "hybrid"
+		open = func(a resolvedArtifact) (io.ReadCloser, inputRecord, error) {
+			return cache.ensure(ctx, a, req.offline)
+		}
+	}
+	if req.offline {
+		strategy = "offline"
+		resolution, err = cache.readResolution(ctx, resolutionPath(id))
+		if err != nil {
+			return runSource{}, fmt.Errorf("open saved resolution for %s (prepare it with datasets pull): %w", id, err)
+		}
+	} else {
+		report.statusf("Resolving %s", id)
+		manifest, err := readManifest(ctx, client)
+		if err != nil {
+			return runSource{}, err
+		}
+		resolution, err = manifest.resolve(id)
+		if err != nil {
+			return runSource{}, err
+		}
+	}
+	preset, err := resolution.preset()
+	if err != nil {
+		return runSource{}, err
+	}
+	files := make(map[string]inputRecord)
+	for _, artifact := range preset.Extra {
+		// Retain provenance for declared dependencies without PFANT filenames.
+		file, record, err := open(artifact)
+		if err != nil {
+			return runSource{}, err
+		}
+		if err := file.Close(); err != nil {
+			return runSource{}, err
+		}
+		files["dataset:"+artifact.datasetID.String()] = record
+	}
+	var source runSource
+	grid := preset.Files["grid.moo"]
+	if !req.remoteOnly {
+		source, err = cache.openCachedGrid(ctx, grid, req.offline, files)
+		if err != nil {
+			return runSource{}, err
+		}
+	}
+	if source.grid == nil {
+		report.statusf("Preparing remote atmosphere grid (%s)", grid.datasetID)
+		source.grid, err = openPresetGridRanges(ctx, client, grid, files, open)
+		if err != nil {
+			return runSource{}, err
+		}
+	}
+
+	if closeCache != nil {
+		closeGrid := source.close
+		source.close = func() error {
+			if closeGrid != nil {
+				return errors.Join(closeGrid(), closeCache())
+			}
+			return closeCache()
+		}
+	}
+	if strategy == "hybrid" {
+		checkGrid := source.check
+		source.check = func() error {
+			if checkGrid != nil {
+				if err := checkGrid(); err != nil {
+					return err
+				}
+			}
+			return cache.saveResolution(ctx, resolution)
+		}
+	}
+	source.record = sourceRecord{Preset: &id, DatasetStrategy: strategy, Files: files}
+	source.open = func(name string) (io.ReadCloser, error) {
+		artifact, ok := preset.Files[name]
+		if !ok {
+			// GoFANT probes mollist.dat before opening the catalog.
+			return nil, fs.ErrNotExist
+		}
+		file, record, err := open(artifact)
+		if err != nil {
+			// A missing pin is a hard error, including for optional PFANT files.
+			if errors.Is(err, fs.ErrNotExist) {
+				return nil, fmt.Errorf("load pinned %s: %v", name, err)
+			}
+			return nil, fmt.Errorf("load pinned %s: %w", name, err)
+		}
+		files[name] = record
+		return file, nil
+	}
+	ready = true
+	return source, nil
+}
+
+func (c datasetCache) openCachedGrid(ctx context.Context, artifact resolvedArtifact, offline bool, files map[string]inputRecord) (runSource, error) {
+	file, record, err := c.openVerified(ctx, artifact)
+	if err != nil {
+		if !offline && (errors.Is(err, fs.ErrNotExist) || errors.Is(err, errArtifactIntegrity)) {
+			return runSource{}, nil
+		}
+		return runSource{}, fmt.Errorf("cached grid %s: %w", artifact.datasetID, err)
+	}
+	c.report.detailf("Preparing cached atmosphere grid (%s)", artifact.datasetID)
+	info, err := file.Stat()
+	if err != nil {
+		file.Close()
+		return runSource{}, err
+	}
+	source, err := prepareLocalGrid(file, info, record.Path)
+	if err != nil {
+		file.Close()
+		return runSource{}, err
+	}
+	files["grid.moo"] = record
+	return source, nil
+}
+
+func openRemoteArtifact(ctx context.Context, client *http.Client, artifact resolvedArtifact) (io.ReadCloser, inputRecord, error) {
+	body, observed, err := artifact.download(ctx, client)
+	if err != nil {
+		return nil, inputRecord{}, err
+	}
+	defer body.Close()
+	var data bytes.Buffer
+	if err := artifact.copyVerified(ctx, &data, body); err != nil {
+		return nil, inputRecord{}, fmt.Errorf("verify %s: %w", artifact.datasetID, err)
+	}
+	record := artifact.record()
+	record.SizeBytes, record.SHA256, record.ChecksumStatus = *artifact.Size, artifact.SHA256, "verified"
+	record.ETag, record.ResolvedURL = observed.ETag, observed.ResolvedURL
+	return io.NopCloser(&data), record, nil
+}
+
+func openPresetGridRanges(ctx context.Context, client *http.Client, artifact resolvedArtifact, files map[string]inputRecord, open func(resolvedArtifact) (io.ReadCloser, inputRecord, error)) (*pfantio.MOOGrid, error) {
+	ranges, err := openGridRanges(ctx, client, artifact.URL)
+	if err != nil {
+		return nil, err
+	}
+	if ranges.Size() != *artifact.Size {
+		return nil, fmt.Errorf("remote grid %s has %d bytes, manifest expects %d", artifact.datasetID, ranges.Size(), *artifact.Size)
+	}
+	record := artifact.record()
+	record.SizeBytes, record.ETag, record.ChecksumStatus = ranges.Size(), ranges.ETag(), "not_checked"
+	files["grid.moo"] = record
+
+	index, ok := artifact.index()
+	if !ok {
+		return readRemoteGrid(ranges)
+	}
+	indexFile, indexRecord, err := open(index)
+	if err != nil {
+		return nil, err
+	}
+	defer indexFile.Close()
+	grid, err := pfantio.ReadMOOGridWithIndex(ranges, ranges.Size(), ranges.ETag(), contextReader{ctx, indexFile})
+	if err != nil {
+		return nil, fmt.Errorf("remote MARCS grid header index %s: %w", index.datasetID, err)
+	}
+	files["grid.moo.index"] = indexRecord
+	return grid, nil
+}

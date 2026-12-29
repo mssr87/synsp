@@ -92,7 +92,7 @@ func writeBundle(ctx context.Context, out string, source sourceRecord, options g
 	output.Samples = n
 	output.FirstAngstrom, output.LastAngstrom = wavelengths[0], wavelengths[n-1]
 	record := runRecord{
-		SchemaVersion: 1, Inputs: source, Spectrum: output,
+		SchemaVersion: 2, Inputs: source, Spectrum: output,
 		ModelIndices: result.Selection.Indices, OutsideGrid: result.Selection.Outside,
 		Settings: settingsRecord{
 			EffectiveTemperatureK: options.Target.TemperatureK,
@@ -143,6 +143,11 @@ func writeBundle(ctx context.Context, out string, source sourceRecord, options g
 
 	if err := writeSpectrum(ctx, filepath.Join(stage, "spectrum.csv"), wavelengths, flux, continuum, normalized); err != nil {
 		return fmt.Errorf("write spectrum.csv: %w", err)
+	}
+	for name, file := range record.Inputs.Files {
+		file.URL = publicURL(file.URL)
+		file.ResolvedURL = publicURL(file.ResolvedURL)
+		record.Inputs.Files[name] = file
 	}
 	data, err := json.MarshalIndent(record, "", "  ")
 	if err != nil {

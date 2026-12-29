@@ -52,7 +52,7 @@ func TestLocalSynthesis(t *testing.T) {
 			}
 			run := checkRun(t, http.DefaultClient, args, out, tc.processing)
 			grid := run.Inputs.Files["grid.moo"]
-			if run.Inputs.Mode != "local" || grid.Path != gridPath || grid.Override != (tc.fwhm > 0) || grid.VerifiedSHA256 != checksum(files["grid.moo"]) || run.Settings.Workers != 2 {
+			if run.Inputs.Mode != "local" || grid.Path != gridPath || grid.Override != (tc.fwhm > 0) || grid.SHA256 != checksum(files["grid.moo"]) || run.Settings.Workers != 2 {
 				t.Fatalf("unexpected provenance: %+v", run)
 			}
 
@@ -100,9 +100,9 @@ func TestSynthesisWithDirectGridURL(t *testing.T) {
 	record := result.Inputs.Files["grid.moo"]
 	main := result.Inputs.Files["main.dat"]
 	if result.Inputs.Mode != "hybrid" || result.Inputs.InputDir != dir ||
-		record.URL != gridURL || record.ETag != etag || record.SizeBytes != int64(len(grid)) ||
-		!record.Override || record.VerifiedSHA256 != "" ||
-		main.Path != filepath.Join(dir, "main.dat") || main.VerifiedSHA256 != checksum(files["main.dat"]) {
+		record.URL != publicURL(gridURL) || record.ETag != etag || record.SizeBytes != int64(len(grid)) ||
+		!record.Override || record.SHA256 != "" ||
+		main.Path != filepath.Join(dir, "main.dat") || main.SHA256 != checksum(files["main.dat"]) {
 		t.Fatalf("unexpected direct grid provenance: %+v", result.Inputs)
 	}
 }
@@ -136,7 +136,7 @@ func TestInputOverrides(t *testing.T) {
 	args := []string{"synth", "--input-dir", dir, "--abundances", abundancesURL, "--molecules", catalog, "--out", out}
 	result := checkRun(t, client, args, out, "raw")
 	resolved := result.Inputs.Files
-	if record := resolved["abonds.dat"]; record.URL != abundancesURL || !record.Override || record.VerifiedSHA256 != checksum(abundances) {
+	if record := resolved["abonds.dat"]; record.URL != abundancesURL || !record.Override || record.SHA256 != checksum(abundances) {
 		t.Fatalf("unexpected abundances provenance: %+v", record)
 	}
 	if record := resolved["molecules.dat"]; record.Path != catalog || !record.Override {
@@ -164,7 +164,7 @@ func TestSynthesisWithOnlyRemoteFiles(t *testing.T) {
 	data := testInputs(t, 0)
 	const base = "https://example.org/pfant/"
 	const etag = `"fixture-grid"`
-	data["lists/mollist.dat"] = []byte("catalogs/CH.dat\n")
+	data["lists/mollist.dat"] = []byte("catalogs/CH.dat?signature=private-test\n")
 	data["lists/catalogs/CH.dat"] = data["molecules.dat"]
 	// Supply abundances for every element used by GoFANT's dissociation fallback.
 	var abundances bytes.Buffer
@@ -184,6 +184,9 @@ func TestSynthesisWithOnlyRemoteFiles(t *testing.T) {
 		if name == "grid.moo" {
 			w.Header().Set("ETag", etag)
 		}
+		if name == "lists/catalogs/CH.dat" && r.URL.Query().Get("signature") != "private-test" {
+			t.Error("molecular catalog request did not retain the signature")
+		}
 		http.ServeContent(w, r, name, time.Time{}, bytes.NewReader(content))
 	})
 	client := &http.Client{Transport: testTransport(handler)}
@@ -200,14 +203,14 @@ func TestSynthesisWithOnlyRemoteFiles(t *testing.T) {
 				tc.flag, base + tc.file,
 			}
 			if tc.flag == "-M" {
-				args = append(args, "-a", base+"abonds.dat", "-d", base+"dissoc.dat")
+				args = append(args, "--remote-only", "-a", base+"abonds.dat", "-d", base+"dissoc.dat")
 			} else {
 				args = append(args, "-a", base+"fallback-abonds.dat")
 			}
 			result := checkRun(t, client, args, out, "raw")
 			record := result.Inputs.Files[tc.catalogKey]
 			if result.Inputs.Mode != "remote" || result.Inputs.InputDir != "" ||
-				record.URL != tc.catalogURL || record.VerifiedSHA256 != checksum(data["molecules.dat"]) ||
+				record.URL != tc.catalogURL || record.SHA256 != checksum(data["molecules.dat"]) ||
 				result.Inputs.Files["grid.moo"].ETag != etag {
 				t.Fatalf("unexpected remote provenance: %+v", result.Inputs)
 			}
@@ -334,7 +337,7 @@ func checkRun(t *testing.T, client *http.Client, args []string, out, processing 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if run.SchemaVersion != 1 || run.Spectrum.Processing != processing ||
+	if run.SchemaVersion != 2 || run.Spectrum.Processing != processing ||
 		run.Spectrum.Samples < 2 || run.Spectrum.Samples != len(rows)-1 ||
 		strings.Join(rows[0], ",") != "wavelength_angstrom,spectrum,continuum,normalized_flux" {
 		t.Fatalf("unexpected spectrum metadata/CSV: %+v", run.Spectrum)

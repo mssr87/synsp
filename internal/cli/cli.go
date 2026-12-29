@@ -20,11 +20,13 @@ type fileOption struct {
 }
 
 type request struct {
-	inputDir, out  string
-	gridIndex      string
-	workers        int
-	quiet, verbose bool
-	overrides      map[string]string
+	inputDir, out             string
+	preset, version, cacheDir string
+	offline, remoteOnly       bool
+	gridIndex                 string
+	workers                   int
+	quiet, verbose            bool
+	overrides                 map[string]string
 }
 
 func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
@@ -37,7 +39,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, client *h
 	cmd.SetOut(stdout)
 	cmd.SetErr(stderr)
 	if err := cmd.ExecuteContext(ctx); err != nil {
-		fmt.Fprintln(stderr, "synsp:", err)
+		fmt.Fprintln(stderr, "synsp:", diagnosticURL.ReplaceAllStringFunc(err.Error(), publicURL))
 		if errors.Is(err, context.Canceled) {
 			return 130
 		}
@@ -54,6 +56,7 @@ func command(client *http.Client) *cobra.Command {
 		SilenceUsage:  true,
 	}
 	var req request
+	root.PersistentFlags().StringVar(&req.cacheDir, "cache-dir", "", "Dataset cache directory (defaults to the user cache directory)")
 	files := []fileOption{
 		{"grid", "g", "grid.moo", "MARCS atmosphere grid", true},
 		{"main", "m", "main.dat", "PFANT run settings", true},
@@ -75,6 +78,9 @@ Use --input-dir for standard PFANT filenames, or supply every required file
 explicitly. File flags override the directory defaults and accept local paths
 or HTTP(S) URLs. Remote grids require byte ranges and a strong ETag.
 Use --grid-index with a remote grid URL to load a trusted companion index.
+Use --preset and --version for a manifest-pinned PFANT setup. To run offline,
+prepare the setup with datasets pull, then use --offline. Use --remote-only
+to load remote inputs without opening a persistent dataset cache.
 
 Supply --molecules for a single catalog or --molecule-list for a list.
 List entries resolve relative to --input-dir when supplied, or relative to
@@ -90,6 +96,12 @@ or specific intensity at a disk position.`,
   synsp synth -i ./pfant-run -g https://example.org/grid.moo -a ./custom-abonds.dat -o ./custom-run`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if cmd.Flags().Changed("preset") && req.preset == "" {
+				return errors.New("--preset requires a name")
+			}
+			if cmd.Flags().Changed("version") && (req.preset == "" || req.version == "") {
+				return errors.New("--version requires a nonempty version and --preset")
+			}
 			if cmd.Flags().Changed("grid-index") && req.gridIndex == "" {
 				return errors.New("--grid-index requires a path or HTTP(S) URL")
 			}
@@ -116,6 +128,10 @@ or specific intensity at a disk position.`,
 	}
 	flags := synth.Flags()
 	flags.StringVarP(&req.inputDir, "input-dir", "i", "", "Directory supplying default PFANT inputs")
+	flags.StringVar(&req.preset, "preset", "", "Published PFANT setup to resolve through the dataset manifest")
+	flags.StringVar(&req.version, "version", defaultPresetVersion, "Exact preset version")
+	flags.BoolVar(&req.offline, "offline", false, "Disable network access and use local inputs or a prepared dataset cache")
+	flags.BoolVar(&req.remoteOnly, "remote-only", false, "Use remote inputs without accessing the persistent dataset cache")
 	for _, file := range files {
 		flags.StringP(file.flag, file.short, "", fmt.Sprintf("%s path or HTTP(S) URL (overrides %s)", file.description, file.filename))
 	}
@@ -125,7 +141,8 @@ or specific intensity at a disk position.`,
 	flags.BoolVarP(&req.quiet, "quiet", "q", false, "Show only warnings and errors")
 	flags.BoolVarP(&req.verbose, "verbose", "v", false, "Show input activity, timings, and synthesis interval counts")
 	synth.MarkFlagsMutuallyExclusive("quiet", "verbose")
-	root.AddCommand(synth)
+	synth.MarkFlagsMutuallyExclusive("offline", "remote-only")
+	root.AddCommand(synth, datasetsCommand(client, &req.cacheDir))
 	return root
 }
 
@@ -139,6 +156,29 @@ func (r request) validate(files []fileOption) error {
 		return errors.New("--workers must be at least 1")
 	case r.gridIndex != "" && !isHTTP(r.overrides["grid.moo"]):
 		return errors.New("--grid-index requires a direct HTTP(S) --grid URL")
+	}
+	if r.preset != "" {
+		if r.inputDir != "" || len(r.overrides) != 0 {
+			return errors.New("--preset conflicts with --input-dir and file overrides")
+		}
+		return nil
+	}
+	if r.offline {
+		for _, file := range files {
+			if isHTTP(r.overrides[file.filename]) {
+				return fmt.Errorf("--offline requires a local --%s input", file.flag)
+			}
+		}
+	}
+	if r.remoteOnly {
+		if r.inputDir != "" || (r.gridIndex != "" && !isHTTP(r.gridIndex)) {
+			return errors.New("--remote-only requires HTTP(S) inputs")
+		}
+		for _, file := range files {
+			if location := r.overrides[file.filename]; location != "" && !isHTTP(location) {
+				return fmt.Errorf("--remote-only requires an HTTP(S) --%s URL", file.flag)
+			}
+		}
 	}
 	if r.inputDir != "" {
 		return nil
