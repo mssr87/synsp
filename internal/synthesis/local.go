@@ -20,44 +20,14 @@ import (
 	"github.com/mssr87/synsp/internal/inputio"
 )
 
-func openInputs(ctx context.Context, client *http.Client, req Request, report Progress) (runSource, error) {
-	var inputDir string
-	var root *os.Root
-	var err error
-	if req.InputDir != "" {
-		inputDir, err = filepath.Abs(req.InputDir)
-		if err != nil {
-			return runSource{}, err
-		}
-		root, err = os.OpenRoot(inputDir)
-		if err != nil {
-			return runSource{}, fmt.Errorf("open PFANT input directory: %w", err)
-		}
-	}
-	files := make(map[string]InputRecord)
-	source, err := openSelectedGrid(ctx, client, root, req, report, files)
-	if err != nil {
-		if root != nil {
-			err = errors.Join(err, root.Close())
-		}
-		return runSource{}, err
-	}
-	if root != nil {
-		closeGrid := source.close
-		source.close = func() error {
-			if closeGrid == nil {
-				return root.Close()
-			}
-			return errors.Join(closeGrid(), root.Close())
-		}
-	}
-	source.record = SourceRecord{InputDir: inputDir, Files: files}
-	source.open = pfantOpener(ctx, client, root, req, report, files, nil)
-	return source, nil
+type gridSource struct {
+	grid  *pfantio.MOOGrid
+	close func() error
+	check func() error
 }
 
-func openSelectedGrid(ctx context.Context, client *http.Client, root *os.Root, req Request, report Progress, files map[string]InputRecord) (runSource, error) {
-	var source runSource
+func openSelectedGrid(ctx context.Context, client *http.Client, root *os.Root, req Request, report Progress, files map[string]InputRecord) (gridSource, error) {
+	var source gridSource
 	var err error
 	address := req.Overrides["grid.moo"]
 	started := time.Now()
@@ -211,10 +181,10 @@ func openLocalInput(root *os.Root, name, override string) (*os.File, string, err
 	return file, path, err
 }
 
-func openLocalGrid(ctx context.Context, root *os.Root, override string) (runSource, InputRecord, error) {
+func openLocalGrid(ctx context.Context, root *os.Root, override string) (gridSource, InputRecord, error) {
 	file, gridPath, err := openLocalInput(root, "grid.moo", override)
 	if err != nil {
-		return runSource{}, InputRecord{}, fmt.Errorf("open MARCS grid: %w", err)
+		return gridSource{}, InputRecord{}, fmt.Errorf("open MARCS grid: %w", err)
 	}
 	opened := false
 	defer func() {
@@ -224,34 +194,34 @@ func openLocalGrid(ctx context.Context, root *os.Root, override string) (runSour
 	}()
 	info, err := file.Stat()
 	if err != nil {
-		return runSource{}, InputRecord{}, err
+		return gridSource{}, InputRecord{}, err
 	}
 	if !info.Mode().IsRegular() {
-		return runSource{}, InputRecord{}, fmt.Errorf("MARCS grid %q must be a regular file", gridPath)
+		return gridSource{}, InputRecord{}, fmt.Errorf("MARCS grid %q must be a regular file", gridPath)
 	}
 	source, err := prepareLocalGrid(file, info, gridPath)
 	if err != nil {
-		return runSource{}, InputRecord{}, err
+		return gridSource{}, InputRecord{}, err
 	}
 	digest := sha256.New()
 	n, err := io.Copy(digest, inputio.ContextReader{Context: ctx, Reader: io.NewSectionReader(file, 0, info.Size())})
 	if err != nil {
-		return runSource{}, InputRecord{}, fmt.Errorf("hash MARCS grid: %w", err)
+		return gridSource{}, InputRecord{}, fmt.Errorf("hash MARCS grid: %w", err)
 	}
 	if n != info.Size() {
-		return runSource{}, InputRecord{}, fmt.Errorf("MARCS grid %q changed while reading", gridPath)
+		return gridSource{}, InputRecord{}, fmt.Errorf("MARCS grid %q changed while reading", gridPath)
 	}
 	record := InputRecord{Path: gridPath, SizeBytes: n, SHA256: fmt.Sprintf("%x", digest.Sum(nil))}
 	opened = true
 	return source, record, nil
 }
 
-func prepareLocalGrid(file *os.File, info fs.FileInfo, path string) (runSource, error) {
+func prepareLocalGrid(file *os.File, info fs.FileInfo, path string) (gridSource, error) {
 	grid, err := pfantio.ReadMOOGrid(file, info.Size())
 	if err != nil {
-		return runSource{}, fmt.Errorf("read MARCS grid: %w", err)
+		return gridSource{}, fmt.Errorf("read MARCS grid: %w", err)
 	}
-	return runSource{
+	return gridSource{
 		grid: grid, close: file.Close,
 		check: func() error {
 			current, err := file.Stat()

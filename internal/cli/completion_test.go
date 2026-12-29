@@ -18,7 +18,9 @@ func TestConfigPathCompletion(t *testing.T) {
 		directive  cobra.ShellCompDirective
 	}{
 		{"synthesis YAML path", []string{"synth", ""}, "yaml\nyml\n", cobra.ShellCompDirectiveFilterFileExt},
-		{"synthesis already has a path", []string{"synth", "experiment.yaml", ""}, "", cobra.ShellCompDirectiveNoFileComp},
+		{"additional synthesis YAML path", []string{"synth", "experiment.yaml", ""}, "yaml\nyml\n", cobra.ShellCompDirectiveFilterFileExt},
+		{"target mode has a base", []string{"synth", "--targets", "targets.csv", "experiment.yaml", ""}, "", cobra.ShellCompDirectiveNoFileComp},
+		{"target CSV flag", []string{"synth", "experiment.yaml", "--targets", ""}, "csv\n", cobra.ShellCompDirectiveFilterFileExt},
 		{"synthesis preset selected", []string{"synth", "--preset", "arcturus", ""}, "", cobra.ShellCompDirectiveNoFileComp},
 		{"synthesis PFANT directory selected", []string{"synth", "-i", "pfant", ""}, "", cobra.ShellCompDirectiveNoFileComp},
 		{"init destination", []string{"init", ""}, "", cobra.ShellCompDirectiveDefault},

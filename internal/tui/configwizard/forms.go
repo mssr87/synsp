@@ -21,7 +21,7 @@ func (m *initWizard) enter(stage wizardStage) tea.Cmd {
 	switch stage {
 	case wizardStart:
 		groups = []*huh.Group{huh.NewGroup(huh.NewSelect[string]().Title("Choose how to start").
-			Options(huh.NewOption("Published example", "preset"), huh.NewOption("Custom configuration", "custom"),
+			Options(huh.NewOption("Published example", "preset"), huh.NewOption("Custom experiment", "custom"),
 				huh.NewOption("Import PFANT main.dat", "import")).Value(&m.kind))}
 	case wizardSource:
 		if m.kind == "import" {
@@ -82,9 +82,9 @@ func (m *initWizard) enter(stage wizardStage) tea.Cmd {
 		m.viewport.GotoTop()
 		return nil
 	case wizardFilename:
-		groups = []*huh.Group{huh.NewGroup(huh.NewInput().Title("YAML output filename").Value(&m.filename).Validate(func(path string) error {
+		groups = []*huh.Group{huh.NewGroup(huh.NewInput().Title("Experiment file path").Value(&m.filename).Validate(func(path string) error {
 			if strings.TrimSpace(path) == "-" {
-				return errors.New("enter a filename")
+				return errors.New("enter an experiment file path")
 			}
 			return wizardPath(path)
 		}))}

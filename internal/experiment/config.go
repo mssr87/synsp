@@ -25,7 +25,7 @@ type Selection struct {
 	Preset, Version, InputDir string
 }
 
-// Initializer reads preset metadata or PFANT run settings to seed a native configuration.
+// Initializer reads preset metadata or PFANT run settings to seed an experiment file.
 type Initializer struct{ Datasets datasets.Manager }
 
 func (i Initializer) Catalog(ctx context.Context) (datasets.Catalog, error) {
@@ -187,7 +187,7 @@ func Render(config synthesis.Config, out string, template bool) ([]byte, error) 
 	if err := document.Encode(config); err != nil {
 		return nil, err
 	}
-	document.HeadComment = "SynSP synthesis configuration."
+	document.HeadComment = "SynSP experiment file."
 	if template {
 		document.HeadComment += "\nFill in the required settings and select a PFANT input directory, preset, or explicit input files."
 		document.Content = append(document.Content[:2], append([]*yaml.Node{
@@ -240,12 +240,12 @@ func Write(ctx context.Context, stdout io.Writer, destination string, data []byt
 	}
 	stage, err := os.CreateTemp(filepath.Dir(destination), ".synsp-config-*")
 	if err != nil {
-		return fmt.Errorf("stage configuration: %w", err)
+		return fmt.Errorf("stage experiment file: %w", err)
 	}
 	defer os.Remove(stage.Name())
 	_, writeErr := stage.Write(data)
 	if err := errors.Join(writeErr, stage.Close()); err != nil {
-		return fmt.Errorf("write configuration: %w", err)
+		return fmt.Errorf("write experiment file: %w", err)
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -256,7 +256,7 @@ func Write(ctx context.Context, stdout io.Writer, destination string, data []byt
 		err = os.Link(stage.Name(), destination)
 	}
 	if err != nil {
-		return fmt.Errorf("publish configuration %q: %w", destination, err)
+		return fmt.Errorf("publish experiment file %q: %w", destination, err)
 	}
 	return nil
 }

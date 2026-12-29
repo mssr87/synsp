@@ -164,15 +164,14 @@ func TestInvalidNativeConfigFailsBeforeNetwork(t *testing.T) {
 		name, yaml, want string
 		flags            []string
 	}{
-		{"version", "version: 2\npreset: arcturus\n", "expected configuration version 1", nil},
+		{"version", "version: 2\npreset: arcturus\n", "expected experiment file version 1", nil},
 		{"unknown field", "version: 1\npreset: arcturus\nsettings:\n  log_g_cgs: 2\n", "field log_g_cgs not found", nil},
 		{"runtime settings", "version: 1\npreset: arcturus\nexecution:\n  workers: 8\n  access: offline\n", "remove the execution section and use --workers, --offline, or --remote-only at runtime", nil},
 		{"extra document", "version: 1\npreset: arcturus\n---\nversion: 1\n", "one YAML document", nil},
 		{"json", `{"version":1,"preset":"arcturus"}`, "must be YAML", nil},
 		{"conflicting bases", "version: 1\npreset: arcturus\ninput_dir: inputs\n", "choose either preset or input_dir", nil},
-		{"CLI input directory conflict", "version: 1\npreset: arcturus\n", "choose one base configuration source", []string{"--input-dir", "inputs"}},
-		{"CLI preset conflict", "version: 1\ninput_dir: inputs\n", "choose one base configuration source", []string{"--preset", "arcturus"}},
-		{"extra positional path", "version: 1\npreset: arcturus\n", "accepts at most 1 arg", []string{"other.yaml"}},
+		{"CLI input directory conflict", "version: 1\npreset: arcturus\n", "choose one base input", []string{"--input-dir", "inputs"}},
+		{"CLI preset conflict", "version: 1\ninput_dir: inputs\n", "choose one base input", []string{"--preset", "arcturus"}},
 		{"missing required field", "version: 1\npreset: arcturus\nsettings: {}\n", "settings.temperature_k is required", nil},
 		{"nonfinite flags", "version: 1\npreset: arcturus\n", "must be finite", []string{"--metallicity", "NaN"}},
 		{"zero step", "version: 1\npreset: arcturus\n", "must be positive", []string{"--wavelength-step", "0"}},

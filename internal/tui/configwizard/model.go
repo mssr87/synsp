@@ -46,7 +46,7 @@ const (
 
 var wizardTitles = [...]string{
 	"Starting point", "Starting point", "Datasets", "Datasets", "Atmosphere", "Composition",
-	"Wavelength sampling", "Post-processing", "Review", "Save", "Preview", "Replace configuration",
+	"Wavelength sampling", "Post-processing", "Review", "Save", "Preview", "Replace experiment file",
 }
 
 type wizardCatalogResult struct {
@@ -455,13 +455,13 @@ func (m *initWizard) View() tea.View {
 	help := "Ctrl+B previous stage   Esc cancel"
 	switch {
 	case m.loading || m.waiting:
-		body = m.spinner.View() + " Reading configuration sources"
+		body = m.spinner.View() + " Loading experiment inputs"
 	case m.form != nil:
 		body = m.form.View()
 	case m.stage == wizardReview || m.stage == wizardPreview:
 		body = m.viewport.View()
 		if m.stage == wizardReview {
-			help = "↑↓ scroll   Enter choose filename   " + help
+			help = "↑↓ scroll   Enter choose experiment file   " + help
 		} else {
 			help = "↑↓ scroll   Enter save   " + help
 		}

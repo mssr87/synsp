@@ -31,11 +31,11 @@ func createInitCommand(client *http.Client, cacheDir *string, terminal initTermi
 	var interactive, force bool
 	cmd := &cobra.Command{
 		Use:   "init [experiment.yaml]",
-		Short: "Generate an editable YAML synthesis configuration",
-		Long: `Generate an editable YAML synthesis configuration.
+		Short: "Create an editable YAML experiment file",
+		Long: `Create an editable YAML experiment file.
 
 Run without arguments in a terminal to open the wizard. Pass a destination
-to generate YAML directly, or use - to print YAML to stdout. Use --interactive
+to write the experiment file directly, or use - to print YAML to stdout. Use --interactive
 with a destination to open the wizard with that path filled in.`,
 		Example: `  synsp init
   synsp init experiment.yaml --preset arcturus
@@ -54,7 +54,7 @@ with a destination to open the wizard with that path filled in.`,
 			if len(args) > 0 {
 				out = args[0]
 				if out == "" {
-					return errors.New("provide a nonempty destination path or - for stdout")
+					return errors.New("provide a nonempty experiment file path or - for stdout")
 				}
 			}
 			if selection.Preset != "" && selection.InputDir != "" {
@@ -81,7 +81,7 @@ with a destination to open the wizard with that path filled in.`,
 				return terminal.start(cmd.Context(), service, selection, out, in, stdout)
 			}
 			if out == "" {
-				return errors.New("provide a destination file or - for non-interactive initialization")
+				return errors.New("provide an experiment file path or - for non-interactive initialization")
 			}
 			if out != "-" {
 				if err := experiment.DestinationAvailable(out, force); err != nil {
@@ -109,7 +109,7 @@ with a destination to open the wizard with that path filled in.`,
 	flags.StringVar(&selection.Preset, "preset", "", "Use the settings and dataset pins from a published preset")
 	flags.StringVar(&selection.Version, "version", synthesis.DefaultPresetVersion, "Exact preset version")
 	flags.StringVarP(&selection.InputDir, "input-dir", "i", "", "Import settings from a PFANT input directory")
-	flags.BoolVar(&interactive, "interactive", false, "Open the configuration wizard")
+	flags.BoolVar(&interactive, "interactive", false, "Open the experiment wizard")
 	flags.BoolVar(&force, "force", false, "Replace an existing regular file in non-interactive mode")
 	return cmd
 }

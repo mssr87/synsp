@@ -18,54 +18,46 @@ import (
 	"github.com/mssr87/synsp/internal/inputio"
 )
 
-func openManagedInputs(ctx context.Context, client *http.Client, req Request, report Progress) (runSource, error) {
-	id := datasets.ID{Key: "examples/" + strings.TrimPrefix(req.Preset, "examples/"), Version: req.Version}
-	var cache datasets.Cache
-	var closeCache func() error
-	ready := false
-	defer func() {
-		if !ready && closeCache != nil {
-			closeCache()
-		}
-	}()
+// managedStore keeps one manifest snapshot and cache lease for the invocation.
+type managedStore struct {
+	client   *http.Client
+	cache    datasets.Cache
+	close    func() error
+	manifest datasets.Manifest
+	saved    map[datasets.ID]bool
+}
 
-	var resolution datasets.Resolution
-	var manifest datasets.Manifest
-	var saved []datasets.Resolution
-	var presetID *datasets.ID
-	var err error
-	strategy := "remote-only"
-	open := func(a datasets.ResolvedArtifact) (io.ReadCloser, InputRecord, error) {
-		report.statusf("Downloading %s", a.ID)
-		return openRemoteArtifact(ctx, client, a)
-	}
-	if !req.RemoteOnly {
-		cache, err = datasets.OpenCache(req.CacheDir, client, !req.Offline)
+type managedPlan struct {
+	inputs PresetInputs
+	record SourceRecord
+	saved  []datasets.Resolution
+}
+
+func (store *managedStore) plan(ctx context.Context, req Request, report Progress) (managedPlan, error) {
+	if !req.RemoteOnly && store.close == nil {
+		cache, err := datasets.OpenCache(req.CacheDir, store.client, !req.Offline)
 		if err != nil {
-			return runSource{}, err
+			return managedPlan{}, err
 		}
 		lock, err := cache.Lock(ctx, false)
 		if err != nil {
 			cache.Close()
-			return runSource{}, err
+			return managedPlan{}, err
 		}
-		closeCache = func() error { return errors.Join(lock.Close(), cache.Close()) }
-		strategy = "hybrid"
-		open = func(a datasets.ResolvedArtifact) (io.ReadCloser, InputRecord, error) {
-			file, err := cache.Ensure(ctx, a, req.Offline, func(update datasets.Transfer) {
-				if update.Started {
-					report.statusf("Downloading %s", update.ID)
-				}
-			})
-			if err != nil {
-				return nil, InputRecord{}, err
-			}
-			return file, cachedRecord(a, file), nil
-		}
+		store.cache = cache
+		store.close = func() error { return errors.Join(lock.Close(), cache.Close()) }
 	}
+	strategy := "hybrid"
 	if req.Offline {
 		strategy = "offline"
+	} else if req.RemoteOnly {
+		strategy = "remote-only"
 	}
+	id := datasets.ID{Key: "examples/" + strings.TrimPrefix(req.Preset, "examples/"), Version: req.Version}
+	var resolution datasets.Resolution
+	var saved []datasets.Resolution
+	var presetID *datasets.ID
+	var err error
 	preset := PresetInputs{Files: make(map[string]datasets.ResolvedArtifact)}
 	if req.Preset != "" {
 		presetID = &id
@@ -76,27 +68,29 @@ func openManagedInputs(ctx context.Context, client *http.Client, req Request, re
 		} else {
 			report.statusf("Resolving configured datasets")
 		}
-		manifest, err = datasets.ReadManifest(ctx, client)
-		if err != nil {
-			return runSource{}, err
+		if store.manifest == nil {
+			store.manifest, err = datasets.ReadManifest(ctx, store.client)
+			if err != nil {
+				return managedPlan{}, err
+			}
 		}
 	}
 	if presetID != nil {
 		if req.Offline {
 			report.statusf("Resolving cached %s", id)
-			resolution, err = cache.LoadResolution(ctx, id)
+			resolution, err = store.cache.LoadResolution(ctx, id)
 			if err != nil {
-				return runSource{}, fmt.Errorf("open saved resolution for %s (prepare it with datasets pull): %w", id, err)
+				return managedPlan{}, fmt.Errorf("open saved resolution for %s (prepare it with datasets pull): %w", id, err)
 			}
 		} else {
-			resolution, err = manifest.Resolve(id)
+			resolution, err = store.manifest.Resolve(id)
 			if err != nil {
-				return runSource{}, err
+				return managedPlan{}, err
 			}
 		}
 		preset, err = PresetFiles(resolution)
 		if err != nil {
-			return runSource{}, err
+			return managedPlan{}, err
 		}
 		saved = append(saved, resolution)
 	}
@@ -107,12 +101,12 @@ func openManagedInputs(ctx context.Context, client *http.Client, req Request, re
 	for _, filename := range sortedKeys(req.Datasets) {
 		pin := req.Datasets[filename]
 		if req.Offline {
-			resolution, err = cache.FindResolution(ctx, pin, false)
+			resolution, err = store.cache.FindResolution(ctx, pin, false)
 		} else {
-			resolution, err = manifest.Resolve(pin)
+			resolution, err = store.manifest.Resolve(pin)
 		}
 		if err != nil {
-			return runSource{}, fmt.Errorf("resolve %s for %s: %w", pin, filename, err)
+			return managedPlan{}, fmt.Errorf("resolve %s for %s: %w", pin, filename, err)
 		}
 		if original, ok := preset.Files[filename]; ok && original.ID != pin {
 			if overrides == nil {
@@ -133,34 +127,49 @@ func openManagedInputs(ctx context.Context, client *http.Client, req Request, re
 		preset.Extra = append(preset.Extra, resolution.Entries[1:]...)
 		saved = append(saved, resolution)
 	}
-	files := make(map[string]InputRecord)
-	for _, artifact := range preset.Extra {
-		// Retain provenance for declared dependencies without PFANT filenames.
-		file, record, err := open(artifact)
-		if err != nil {
-			return runSource{}, err
-		}
-		if err := file.Close(); err != nil {
-			return runSource{}, err
-		}
-		files["dataset:"+artifact.ID.String()] = record
+	return managedPlan{
+		inputs: preset, saved: saved,
+		record: SourceRecord{Preset: presetID, DatasetStrategy: strategy, PresetOverrides: overrides},
+	}, nil
+}
+
+func (store *managedStore) openArtifact(ctx context.Context, req Request, report Progress, a datasets.ResolvedArtifact) (io.ReadCloser, InputRecord, error) {
+	if req.RemoteOnly {
+		report.statusf("Downloading %s", a.ID)
+		return openRemoteArtifact(ctx, store.client, a)
 	}
-	var source runSource
-	grid := preset.Files["grid.moo"]
+	file, err := store.cache.Ensure(ctx, a, req.Offline, func(update datasets.Transfer) {
+		if update.Started {
+			report.statusf("Downloading %s", update.ID)
+		}
+	})
+	if err != nil {
+		return nil, InputRecord{}, err
+	}
+	return file, cachedRecord(a, file), nil
+}
+
+func (store *managedStore) openGrid(ctx context.Context, req Request, report Progress, plan managedPlan, files map[string]InputRecord) (gridSource, error) {
+	open := func(a datasets.ResolvedArtifact) (io.ReadCloser, InputRecord, error) {
+		return store.openArtifact(ctx, req, report, a)
+	}
+	var source gridSource
+	var err error
+	grid := plan.inputs.Files["grid.moo"]
 	if req.Overrides["grid.moo"] != "" {
 		report.statusf("Preparing explicit atmosphere grid")
-		source, err = openSelectedGrid(ctx, client, nil, req, report, files)
+		source, err = openSelectedGrid(ctx, store.client, nil, req, report, files)
 	} else {
 		if !req.RemoteOnly {
-			source, err = openCachedGrid(ctx, cache, grid, req.Offline, report, files)
+			source, err = openCachedGrid(ctx, store.cache, grid, req.Offline, report, files)
 		}
 		if err == nil && source.grid == nil {
 			report.statusf("Preparing remote atmosphere grid (%s)", grid.ID)
-			source.grid, err = openPresetGridRanges(ctx, client, grid, files, open)
+			source.grid, err = openPresetGridRanges(ctx, store.client, grid, files, open)
 		}
 	}
 	if err != nil {
-		return runSource{}, err
+		return gridSource{}, err
 	}
 	if _, selected := req.Datasets["grid.moo"]; selected {
 		for _, name := range []string{"grid.moo", "grid.moo.index"} {
@@ -171,39 +180,17 @@ func openManagedInputs(ctx context.Context, client *http.Client, req Request, re
 		}
 	}
 
-	if closeCache != nil {
-		closeGrid := source.close
-		source.close = func() error {
-			if closeGrid != nil {
-				return errors.Join(closeGrid(), closeCache())
-			}
-			return closeCache()
-		}
-	}
-	if strategy == "hybrid" {
-		checkGrid := source.check
-		source.check = func() error {
-			if checkGrid != nil {
-				if err := checkGrid(); err != nil {
-					return err
-				}
-			}
-			for _, resolution := range saved {
-				if err := cache.SaveResolution(ctx, resolution); err != nil {
-					return err
-				}
-			}
-			return nil
-		}
-	}
-	source.record = SourceRecord{Preset: presetID, DatasetStrategy: strategy, Files: files, PresetOverrides: overrides}
-	source.open = pfantOpener(ctx, client, nil, req, report, files, func(name string) (io.ReadCloser, error) {
-		artifact, ok := preset.Files[name]
+	return source, nil
+}
+
+func (store *managedStore) opener(ctx context.Context, req Request, report Progress, plan managedPlan, files map[string]InputRecord) func(string) (io.ReadCloser, error) {
+	return pfantOpener(ctx, store.client, nil, req, report, files, func(name string) (io.ReadCloser, error) {
+		artifact, ok := plan.inputs.Files[name]
 		if !ok {
 			// GoFANT probes mollist.dat before opening the catalog.
 			return nil, fs.ErrNotExist
 		}
-		file, record, err := open(artifact)
+		file, record, err := store.openArtifact(ctx, req, report, artifact)
 		if err != nil {
 			// A missing pin is a hard error, including for optional PFANT files.
 			if errors.Is(err, fs.ErrNotExist) {
@@ -215,8 +202,24 @@ func openManagedInputs(ctx context.Context, client *http.Client, req Request, re
 		files[name] = record
 		return file, nil
 	})
-	ready = true
-	return source, nil
+}
+
+func (store *managedStore) save(ctx context.Context, plan managedPlan) error {
+	if plan.record.DatasetStrategy != "hybrid" {
+		return nil
+	}
+	if store.saved == nil {
+		store.saved = make(map[datasets.ID]bool)
+	}
+	for _, resolution := range plan.saved {
+		if !store.saved[resolution.ID] {
+			if err := store.cache.SaveResolution(ctx, resolution); err != nil {
+				return err
+			}
+			store.saved[resolution.ID] = true
+		}
+	}
+	return nil
 }
 
 func presetOverrides(req Request, preset PresetInputs) map[string]PresetOverride {
@@ -248,25 +251,25 @@ func presetOverrides(req Request, preset PresetInputs) map[string]PresetOverride
 	return overrides
 }
 
-func openCachedGrid(ctx context.Context, c datasets.Cache, artifact datasets.ResolvedArtifact, offline bool, report Progress, files map[string]InputRecord) (runSource, error) {
+func openCachedGrid(ctx context.Context, c datasets.Cache, artifact datasets.ResolvedArtifact, offline bool, report Progress, files map[string]InputRecord) (gridSource, error) {
 	file, err := c.OpenVerified(ctx, artifact)
 	if err != nil {
 		if !offline && (errors.Is(err, fs.ErrNotExist) || errors.Is(err, datasets.ErrIntegrity)) {
-			return runSource{}, nil
+			return gridSource{}, nil
 		}
-		return runSource{}, fmt.Errorf("cached grid %s: %w", artifact.ID, err)
+		return gridSource{}, fmt.Errorf("cached grid %s: %w", artifact.ID, err)
 	}
 	report.statusf("Preparing cached atmosphere grid (%s)", artifact.ID)
 	info, err := file.Stat()
 	if err != nil {
 		file.Close()
-		return runSource{}, err
+		return gridSource{}, err
 	}
 	record := cachedRecord(artifact, file)
 	source, err := prepareLocalGrid(file, info, record.Path)
 	if err != nil {
 		file.Close()
-		return runSource{}, err
+		return gridSource{}, err
 	}
 	files["grid.moo"] = record
 	return source, nil

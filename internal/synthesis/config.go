@@ -41,7 +41,7 @@ func ReadConfig(path string) (Config, InputRecord, error) {
 		return config, InputRecord{}, err
 	}
 	if !info.Mode().IsRegular() {
-		return config, InputRecord{}, errors.New("configuration must be a regular file")
+		return config, InputRecord{}, errors.New("experiment file must be a regular file")
 	}
 	file, err := os.Open(path)
 	if err != nil {
@@ -54,10 +54,10 @@ func ReadConfig(path string) (Config, InputRecord, error) {
 		return config, InputRecord{}, err
 	}
 	if len(data) > maxConfigBytes {
-		return config, InputRecord{}, errors.New("configuration exceeds 1 MiB")
+		return config, InputRecord{}, errors.New("experiment file exceeds 1 MiB")
 	}
 	if json.Valid(data) {
-		return config, InputRecord{}, errors.New("configuration must be YAML")
+		return config, InputRecord{}, errors.New("experiment file must be YAML")
 	}
 	decoder := yaml.NewDecoder(bytes.NewReader(data))
 	decoder.KnownFields(true)
@@ -68,12 +68,12 @@ func ReadConfig(path string) (Config, InputRecord, error) {
 		return config, InputRecord{}, err
 	}
 	if err := decoder.Decode(new(yaml.Node)); err == nil {
-		return config, InputRecord{}, errors.New("configuration must contain one YAML document")
+		return config, InputRecord{}, errors.New("experiment file must contain one YAML document")
 	} else if !errors.Is(err, io.EOF) {
 		return config, InputRecord{}, err
 	}
 	if config.Version != 1 {
-		return config, InputRecord{}, fmt.Errorf("expected configuration version 1, got %d", config.Version)
+		return config, InputRecord{}, fmt.Errorf("expected experiment file version 1, got %d", config.Version)
 	}
 	record := InputRecord{Path: path, SizeBytes: int64(len(data)), SHA256: fmt.Sprintf("%x", sha256.Sum256(data))}
 	return config, record, nil
@@ -82,7 +82,7 @@ func ReadConfig(path string) (Config, InputRecord, error) {
 func (r *Request) LoadConfig(path string, versionExplicit bool) error {
 	config, record, err := ReadConfig(path)
 	if err != nil {
-		return fmt.Errorf("read YAML configuration %q: %w", path, err)
+		return fmt.Errorf("read experiment file %q: %w", path, err)
 	}
 	r.Config = &record
 	return r.ApplyConfig(config, filepath.Dir(record.Path), versionExplicit)
@@ -90,17 +90,17 @@ func (r *Request) LoadConfig(path string, versionExplicit bool) error {
 
 func (r *Request) ApplyConfig(config Config, base string, versionExplicit bool) error {
 	if config.Preset != "" && config.InputDir != "" {
-		return errors.New("in YAML, choose either preset or input_dir")
+		return errors.New("in the experiment file, choose either preset or input_dir")
 	}
 	if inputio.IsHTTP(config.InputDir) {
-		return errors.New("in YAML, input_dir must be a local directory")
+		return errors.New("in the experiment file, input_dir must be a local directory")
 	}
 	if config.InputDir != "" && len(config.Datasets) != 0 {
-		return errors.New("in YAML, use explicit inputs to mix local files and published datasets")
+		return errors.New("in the experiment file, use explicit inputs to mix local files and published datasets")
 	}
 	if config.PresetVersion != "" {
 		if config.Preset == "" {
-			return errors.New("in YAML, preset_version requires preset")
+			return errors.New("in the experiment file, preset_version requires preset")
 		}
 		if !versionExplicit {
 			r.Version = config.PresetVersion
@@ -119,10 +119,10 @@ func (r *Request) ApplyConfig(config Config, base string, versionExplicit bool) 
 		address := config.Inputs[option]
 		name, ok := names[option]
 		if !ok {
-			return fmt.Errorf("unknown YAML inputs field %q", option)
+			return fmt.Errorf("unknown experiment file inputs field %q", option)
 		}
 		if address == "" {
-			return fmt.Errorf("YAML inputs.%s requires a path or HTTP(S) URL", option)
+			return fmt.Errorf("experiment file inputs.%s requires a path or HTTP(S) URL", option)
 		}
 		if name == "grid-index" {
 			r.GridIndex = configPath(base, address)
@@ -145,7 +145,7 @@ func (r *Request) ApplyConfig(config Config, base string, versionExplicit bool) 
 		}
 	}
 	if r.Overrides["molecules.dat"] != "" && r.Overrides["mollist.dat"] != "" {
-		return errors.New("in YAML inputs, choose either molecules or molecule-list")
+		return errors.New("in the experiment file inputs, choose either molecules or molecule-list")
 	}
 	return nil
 }

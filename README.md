@@ -18,11 +18,18 @@ Run Arcturus with its pinned `v1.0.0` preset. SynSP retrieves the inputs and wri
 ./synsp synth --preset arcturus --out ./arcturus-run
 ```
 
-To generate an editable configuration, run `./synsp init` and save `experiment.yaml`. For a non-interactive setup, run `./synsp init experiment.yaml --preset arcturus`.
+To create an editable experiment file, run `./synsp init` and save `experiment.yaml`. For a non-interactive setup, run `./synsp init experiment.yaml --preset arcturus`.
 
 ```sh
 # Edit experiment.yaml, then synthesize.
 ./synsp synth experiment.yaml --out ./experiment-run
 ```
 
-See the [usage guide](docs/usage.md) for configuration, datasets, and offline workflows.
+Pass several YAML files to synthesize multiple experiments in one invocation, or use a CSV to vary parameters from one experiment.
+
+```sh
+./synsp synth experiments/*.yaml --workers 8 --concurrent-targets 2 --out ./results
+./synsp synth experiment.yaml --targets targets.csv --out ./exploration
+```
+
+See the [usage guide](docs/usage.md) for experiment files, target CSVs, datasets, and offline workflows.

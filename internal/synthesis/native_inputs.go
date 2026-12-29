@@ -16,9 +16,8 @@ import (
 
 // GoFANT v0.1.0's combined reader requires main.dat. Assemble its typed
 // inputs using the public PFANT readers when options are supplied separately.
-func readPFANTCatalogs(source runSource, options *gofant.RunOptions) (gofant.Inputs, error) {
+func readPFANTCatalogs(source gridSource, open func(string) (io.ReadCloser, error)) (gofant.Inputs, error) {
 	inputs := gofant.Inputs{Grid: source.grid.Grid(), LoadOpacity: source.grid.ReadOpacity}
-	open := source.open
 	var err error
 	inputs.Ionization, err = decodePFANTFile(open, "absoru2.dat", pfantio.ReadIonizationTable)
 	if err != nil {
@@ -47,13 +46,17 @@ func readPFANTCatalogs(source runSource, options *gofant.RunOptions) (gofant.Inp
 	if err != nil {
 		return gofant.Inputs{}, err
 	}
+	return inputs, nil
+}
+
+func readPFANTComposition(open func(string) (io.ReadCloser, error)) (gofant.Composition, error) {
 	abundances, err := open("abonds.dat")
 	if err != nil {
-		return gofant.Inputs{}, fmt.Errorf("open PFANT input abonds.dat: %w", err)
+		return gofant.Composition{}, fmt.Errorf("open PFANT input abonds.dat: %w", err)
 	}
 	dissociation, err := open("dissoc.dat")
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return gofant.Inputs{}, errors.Join(fmt.Errorf("open PFANT input dissoc.dat: %w", err), abundances.Close())
+		return gofant.Composition{}, errors.Join(fmt.Errorf("open PFANT input dissoc.dat: %w", err), abundances.Close())
 	}
 	ratios, table, err := pfantio.ReadAbundancesAndDissociation(abundances, dissociation)
 	err = errors.Join(err, abundances.Close())
@@ -61,10 +64,9 @@ func readPFANTCatalogs(source runSource, options *gofant.RunOptions) (gofant.Inp
 		err = errors.Join(err, dissociation.Close())
 	}
 	if err != nil {
-		return gofant.Inputs{}, fmt.Errorf("read PFANT abundances and dissociation: %w", err)
+		return gofant.Composition{}, fmt.Errorf("read PFANT abundances and dissociation: %w", err)
 	}
-	options.Composition.AbundancesPerHydrogen, options.Composition.Dissociation = ratios, &table
-	return inputs, nil
+	return gofant.Composition{AbundancesPerHydrogen: ratios, Dissociation: &table}, nil
 }
 
 func readPFANTMolecules(open func(string) (io.ReadCloser, error)) ([]molecular.Species, error) {

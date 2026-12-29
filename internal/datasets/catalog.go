@@ -52,7 +52,7 @@ type Catalog struct {
 	manifest   Manifest
 }
 
-// Inspect refreshes the catalog for read-only callers such as configuration generation.
+// Inspect refreshes the catalog for read-only callers such as experiment file generation.
 func (m Manager) Inspect(ctx context.Context) (Catalog, error) {
 	manifest, err := ReadManifest(ctx, m.Client)
 	catalog := Catalog{manifest: manifest, Online: err == nil}

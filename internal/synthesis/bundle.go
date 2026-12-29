@@ -206,3 +206,22 @@ func writeSpectrum(ctx context.Context, path string, wavelengths, flux, continuu
 	writer.Flush()
 	return writer.Error()
 }
+
+func runWarnings(result gofant.Result) []string {
+	if result.Selection.Outside {
+		return []string{fmt.Sprintf("atmosphere selection used a grid endpoint for an out-of-range target (model indices: %v)", result.Selection.Indices)}
+	}
+	return []string{}
+}
+
+func outputAvailable(path string) error {
+	_, err := os.Lstat(path)
+	switch {
+	case err == nil:
+		return fmt.Errorf("output path %q already exists", path)
+	case !os.IsNotExist(err):
+		return fmt.Errorf("check output path: %w", err)
+	default:
+		return nil
+	}
+}

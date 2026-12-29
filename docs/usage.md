@@ -142,9 +142,9 @@ By default, SynSP reports when it starts loading inputs and when synthesis begin
 
 Messages go to stderr in every mode, including when redirected. Successful synthesis leaves stdout empty and writes the results to the output directory.
 
-## YAML and scientific flags
+## Experiment files and scientific flags
 
-### Generate a configuration
+### Create an experiment file
 
 Run `./synsp init` in a terminal to choose a starting point, review the dataset pins and scientific settings, and preview YAML before saving. Use `Enter` or `Tab` to advance through fields, `Ctrl+B` to go back a stage, and `Esc` to cancel. The wizard confirms before replacing an existing file.
 
@@ -157,11 +157,11 @@ Run `./synsp init` in a terminal to choose a starting point, review the dataset 
 ./synsp synth experiment.yaml --out ./run
 ```
 
-A destination path generates YAML directly. Use `-` to send only YAML to stdout, or add `--interactive` to open the wizard with the destination filled in. Non-interactive generation requires `--force` to replace an existing file. A generic template marks the required settings for you to fill in. Preset initialization reads the manifest and the small `main.dat` settings file. Grids and catalogs are loaded during synthesis or an explicit `datasets pull`. Imported settings are decoded with GoFANT, and the PFANT directory reference is rebased relative to the saved YAML file.
+Pass a destination path to create an experiment file directly. Use `-` to send only YAML to stdout, or add `--interactive` to open the wizard with the destination filled in. Non-interactive generation requires `--force` to replace an existing file. A generic template marks the required settings for you to fill in. Preset initialization reads the manifest and the small `main.dat` settings file. Grids and catalogs are loaded during synthesis or an explicit `datasets pull`. Imported settings are decoded with GoFANT, and the PFANT directory reference is rebased relative to the saved YAML file.
 
-### Configuration format
+### Experiment file format
 
-The positional configuration file accepts one YAML document with `version: 1`. This example uses the published Arcturus datasets and supplies the scientific settings directly.
+An experiment file contains one YAML document with `version: 1`. This example uses the published Arcturus datasets and supplies the scientific settings directly.
 
 ```yaml
 version: 1
@@ -186,15 +186,42 @@ settings:
 ./synsp synth --preset arcturus --wavelength-start 6060 --wavelength-end 6064 --out ./narrow-run
 ```
 
-The YAML file can select a `preset`, an `input_dir`, or explicit `inputs`. Keys under `inputs` use the file-flag names without `--`, such as `grid`, `grid-index`, `ionization`, and `molecule-list`. Local YAML paths are relative to the config file. Local paths passed with flags are relative to the working directory.
+The experiment file can select a `preset`, an `input_dir`, or explicit `inputs`. Keys under `inputs` use the file-flag names without `--`, such as `grid`, `grid-index`, `ionization`, and `molecule-list`. Local YAML paths are relative to the experiment file. Local paths passed with flags are relative to the working directory.
 
 `datasets` can pin published files by role with exact `ID@VERSION` values, such as `grid: marcs/grid/barbuy-pfant@v1.0.0`. Use it with a preset or with explicit `inputs` for the remaining files. When replacing composition datasets, select a matching abundance and dissociation pair. Pull any separately pinned datasets before using offline mode.
 
 Set the worker count and dataset access at runtime with `--workers`, `--offline`, or `--remote-only`. The defaults are one worker and hybrid access.
 
 - Omit `settings` to read `main.dat` from the selected preset or inputs. Supply a complete `settings` block to replace `main.dat`. SynSP rejects an explicit `main` file combined with native settings.
-- When passing a YAML file, select `preset` or `input_dir` in the file itself. Specific input flags override YAML file selections. A CLI grid replacement also displaces the YAML grid index unless you supply `--grid-index`. Use `--version` to override a YAML `preset_version`.
+- When passing an experiment file, select `preset` or `input_dir` in the file itself. Specific input flags override YAML file selections. A CLI grid replacement also displaces the YAML grid index unless you supply `--grid-index`. Use `--version` to override a YAML `preset_version`.
 - Scientific flags apply after loading the base settings. An explicit zero has effect. `--microturbulence` replaces a depth-dependent profile with one uniform velocity. `--gaussian-fwhm 0` disables Gaussian broadening.
+
+### Run multiple experiments
+
+```sh
+./synsp synth arcturus.yaml sun.yaml --out ./results
+./synsp synth experiments/*.yaml --workers 8 --concurrent-targets 2 --out ./parallel-results
+./synsp synth experiment.yaml --targets targets.csv --out ./exploration
+```
+
+With several experiment files, SynSP uses each filename stem as its experiment ID. With `--targets`, pass exactly one experiment file and provide an `id` in every CSV row. IDs must be unique even when compared case-insensitively. Use 1–128 ASCII letters, digits, underscores, hyphens, or periods, starting with a letter or digit. Trailing periods, Windows device names, `summary.json`, and names ending in `.synsp-lock` are reserved.
+
+The CSV header can include any scalar key in the scientific settings table below. Use `atmosphere_metallicity_dex` or its CSV alias `metallicity_dex` for atmosphere metallicity. `microturbulence_km_s` takes a single uniform velocity in km/s. `allow_grid_endpoint` takes `true` or `false`. Each nonempty cell overrides the corresponding setting from the experiment file or PFANT base and any scientific flag. Empty cells inherit that setting. Zero and `false` are explicit values.
+
+```csv
+id,temperature_k,log_g,metallicity_dex
+star-001,4500,2.5,-0.5
+star-002,4750,2.5,-0.5
+star-003,5000,2.5,-0.5
+```
+
+SynSP prepares one group of compatible inputs at a time. Jobs can share an exact grid and its index, ionization data, and line catalogs while using their own composition and scientific settings. Dataset access follows the usual hybrid, offline, or remote-only strategy. For shared HTTP grids, a bounded in-memory opacity cache reuses byte ranges. `--workers` sets the total GoFANT worker budget and `--concurrent-targets` caps the number of experiments in flight. Both default to one.
+
+Multi-experiment runs write one `spectrum.csv` and `run.json` bundle per ID in a new output directory. This layout also applies to a CSV containing one row. Each run records effective settings and input provenance. CSV-derived runs record the CSV checksum and row number. For those runs and runs with multiple experiment files, `run.json` uses `workers: 0` to indicate SDK assignment from the global budget in `summary.json`.
+
+`summary.json` lists experiments in input order even when execution groups compatible inputs together. It includes relative output paths, durations in milliseconds, experiment file identity, and any errors. Durations include time spent waiting for ordered delivery within a wave of concurrent experiments. The statuses are `succeeded`, `failed`, `cancelled` for interrupted or discarded work from a submitted wave, and `unexecuted` for work that never reached synthesis. SynSP stops at the first execution error, keeps complete bundles, and publishes the summary on normal completion, failure, or Ctrl+C. Progress goes to stderr.
+
+### Scientific settings reference
 
 | YAML `settings` key | CLI flag | Meaning |
 | --- | --- | --- |
@@ -219,7 +246,7 @@ Native settings require the temperature, gravity, atmosphere metallicity, abunda
 Choose a new output directory under an existing parent. SynSP publishes the bundle after synthesis and writing both files succeed. An existing output path is an error.
 
 - `spectrum.csv` contains wavelength in angstroms, the emergent spectrum, the continuum, and dimensionless normalized flux. The absolute columns use unscaled cgs values per hertz. The CSV contains the broadened spectrum when enabled, or the raw spectrum otherwise.
-- `run.json` records the effective settings, sampling and units, flux geometry, selected MARCS models, software versions, warnings, and input provenance. For an example run it includes the dataset strategy, preset version, and exact dataset versions. `inputs.config` records the configuration file path and digest. `inputs.files` identifies files used during synthesis. `inputs.preset_overrides` records the original dataset identity and expected digest for each replaced preset file. A replacement is identified by `replacement_file` or, when the YAML settings replace the preset’s `main.dat`, `replacement_config`.
+- `run.json` records the effective settings, sampling and units, flux geometry, selected MARCS models, software versions, warnings, and input provenance. For an example run it includes the dataset strategy, preset version, and exact dataset versions. `inputs.config` records the experiment file path and digest. `inputs.files` identifies files used during synthesis. `inputs.preset_overrides` records the original dataset identity and expected digest for each replaced preset file. A replacement is identified by `replacement_file` or, when the YAML settings replace the preset’s `main.dat`, `replacement_config`.
 
 In schema version 1, `sha256` records the computed digest of a fully read file. When a manifest supplies a digest, `expected_sha256` gives that reference and `checksum_status` is `verified` after a match. A range-read grid records its URL, observed size, and strong ETag under `grid.moo`. For a manifest-pinned grid read by ranges, `checksum_status` is `not_checked` and `sha256` is omitted. If an index was used, `inputs.files["grid.moo.index"]` records its identity and digest. URL provenance omits user information, query strings, and fragments.
 
