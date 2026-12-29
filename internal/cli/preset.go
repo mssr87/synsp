@@ -15,7 +15,7 @@ import (
 	"github.com/mssr87/gofant/pfantio"
 )
 
-func openPresetInputs(ctx context.Context, client *http.Client, req request, report runReport) (runSource, error) {
+func openManagedInputs(ctx context.Context, client *http.Client, req request, report runReport) (runSource, error) {
 	id := datasetID{"examples/" + strings.TrimPrefix(req.preset, "examples/"), req.version}
 	var cache datasetCache
 	var closeCache func() error
@@ -27,6 +27,9 @@ func openPresetInputs(ctx context.Context, client *http.Client, req request, rep
 	}()
 
 	var resolution datasetResolution
+	var manifest datasetManifest
+	var saved []datasetResolution
+	var presetID *datasetID
 	var err error
 	strategy := "remote-only"
 	open := func(a resolvedArtifact) (io.ReadCloser, inputRecord, error) {
@@ -51,25 +54,73 @@ func openPresetInputs(ctx context.Context, client *http.Client, req request, rep
 	}
 	if req.offline {
 		strategy = "offline"
-		report.statusf("Resolving cached %s", id)
-		resolution, err = cache.readResolution(ctx, resolutionPath(id))
-		if err != nil {
-			return runSource{}, fmt.Errorf("open saved resolution for %s (prepare it with datasets pull): %w", id, err)
+	}
+	preset := presetResolution{Files: make(map[string]resolvedArtifact)}
+	if req.preset != "" {
+		presetID = &id
+	}
+	if !req.offline {
+		if presetID != nil {
+			report.statusf("Resolving %s", id)
+		} else {
+			report.statusf("Resolving configured datasets")
 		}
-	} else {
-		report.statusf("Resolving %s", id)
-		manifest, err := readManifest(ctx, client)
-		if err != nil {
-			return runSource{}, err
-		}
-		resolution, err = manifest.resolve(id)
+		manifest, err = readManifest(ctx, client)
 		if err != nil {
 			return runSource{}, err
 		}
 	}
-	preset, err := resolution.preset()
-	if err != nil {
-		return runSource{}, err
+	if presetID != nil {
+		if req.offline {
+			report.statusf("Resolving cached %s", id)
+			resolution, err = cache.readResolution(ctx, resolutionPath(id))
+			if err != nil {
+				return runSource{}, fmt.Errorf("open saved resolution for %s (prepare it with datasets pull): %w", id, err)
+			}
+		} else {
+			resolution, err = manifest.resolve(id)
+			if err != nil {
+				return runSource{}, err
+			}
+		}
+		preset, err = resolution.preset()
+		if err != nil {
+			return runSource{}, err
+		}
+		saved = append(saved, resolution)
+	}
+	var overrides map[string]presetOverride
+	if presetID != nil {
+		overrides = presetOverrides(req, preset)
+	}
+	for _, filename := range sortedKeys(req.datasets) {
+		pin := req.datasets[filename]
+		if req.offline {
+			resolution, err = cache.cachedResolution(ctx, pin, false)
+		} else {
+			resolution, err = manifest.resolve(pin)
+		}
+		if err != nil {
+			return runSource{}, fmt.Errorf("resolve %s for %s: %w", pin, filename, err)
+		}
+		if original, ok := preset.Files[filename]; ok && original.datasetID != pin {
+			if overrides == nil {
+				overrides = make(map[string]presetOverride)
+			}
+			overrides[filename] = presetOverride{datasetID: original.datasetID, ExpectedSHA256: original.SHA256, ReplacementFile: filename}
+			if filename == "grid.moo" {
+				if index, ok := original.index(); ok {
+					replacement := ""
+					if resolution.Entries[0].HeaderIndex != nil {
+						replacement = "grid.moo.index"
+					}
+					overrides["grid.moo.index"] = presetOverride{datasetID: index.datasetID, ExpectedSHA256: index.SHA256, ReplacementFile: replacement}
+				}
+			}
+		}
+		preset.Files[filename] = resolution.Entries[0]
+		preset.Extra = append(preset.Extra, resolution.Entries[1:]...)
+		saved = append(saved, resolution)
 	}
 	files := make(map[string]inputRecord)
 	for _, artifact := range preset.Extra {
@@ -100,6 +151,14 @@ func openPresetInputs(ctx context.Context, client *http.Client, req request, rep
 	if err != nil {
 		return runSource{}, err
 	}
+	if _, selected := req.datasets["grid.moo"]; selected {
+		for _, name := range []string{"grid.moo", "grid.moo.index"} {
+			if record, ok := files[name]; ok {
+				record.Override = true
+				files[name] = record
+			}
+		}
+	}
 
 	if closeCache != nil {
 		closeGrid := source.close
@@ -118,10 +177,15 @@ func openPresetInputs(ctx context.Context, client *http.Client, req request, rep
 					return err
 				}
 			}
-			return cache.saveResolution(ctx, resolution)
+			for _, resolution := range saved {
+				if err := cache.saveResolution(ctx, resolution); err != nil {
+					return err
+				}
+			}
+			return nil
 		}
 	}
-	source.record = sourceRecord{Preset: &id, DatasetStrategy: strategy, Files: files, PresetOverrides: presetOverrides(req, preset)}
+	source.record = sourceRecord{Preset: presetID, DatasetStrategy: strategy, Files: files, PresetOverrides: overrides}
 	source.open = pfantOpener(ctx, client, nil, req, report, files, func(name string) (io.ReadCloser, error) {
 		artifact, ok := preset.Files[name]
 		if !ok {
@@ -136,6 +200,7 @@ func openPresetInputs(ctx context.Context, client *http.Client, req request, rep
 			}
 			return nil, fmt.Errorf("load pinned %s: %w", name, err)
 		}
+		_, record.Override = req.datasets[name]
 		files[name] = record
 		return file, nil
 	})
@@ -144,7 +209,7 @@ func openPresetInputs(ctx context.Context, client *http.Client, req request, rep
 }
 
 func presetOverrides(req request, preset presetResolution) map[string]presetOverride {
-	if len(req.overrides) == 0 {
+	if len(req.overrides) == 0 && req.native == nil {
 		return nil
 	}
 	overrides := make(map[string]presetOverride)
@@ -154,7 +219,11 @@ func presetOverrides(req request, preset presetResolution) map[string]presetOver
 			original = "molecules.dat"
 		}
 		pin := preset.Files[original]
-		overrides[original] = presetOverride{pin.datasetID, pin.SHA256, replacement}
+		overrides[original] = presetOverride{datasetID: pin.datasetID, ExpectedSHA256: pin.SHA256, ReplacementFile: replacement}
+	}
+	if req.native != nil {
+		pin := preset.Files["main.dat"]
+		overrides["main.dat"] = presetOverride{datasetID: pin.datasetID, ExpectedSHA256: pin.SHA256, ReplacementConfig: true}
 	}
 	if req.overrides["grid.moo"] != "" {
 		if index, declared := preset.Files["grid.moo"].index(); declared {
@@ -162,7 +231,7 @@ func presetOverrides(req request, preset presetResolution) map[string]presetOver
 			if req.gridIndex != "" {
 				replacement = "grid.moo.index"
 			}
-			overrides["grid.moo.index"] = presetOverride{index.datasetID, index.SHA256, replacement}
+			overrides["grid.moo.index"] = presetOverride{datasetID: index.datasetID, ExpectedSHA256: index.SHA256, ReplacementFile: replacement}
 		}
 	}
 	return overrides

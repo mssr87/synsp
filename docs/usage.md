@@ -142,12 +142,84 @@ By default, SynSP reports when it starts loading inputs and when synthesis begin
 
 Messages go to stderr in every mode, including when redirected. Successful synthesis leaves stdout empty and writes the results to the output directory.
 
+## YAML and scientific flags
+
+### Generate a configuration
+
+Run `./synsp init` in a terminal to choose a starting point, review the dataset pins and scientific settings, and preview YAML before saving. Use `Enter` or `Tab` to advance through fields, `Ctrl+B` to go back a stage, and `Esc` to cancel. The wizard confirms before replacing an existing file.
+
+```sh
+./synsp init --interactive --preset arcturus
+./synsp init --preset arcturus --out experiment.yaml
+./synsp init --input-dir ./pfant-run --out imported.yaml
+./synsp init --out template.yaml
+./synsp init --preset arcturus --out -
+./synsp synth --config experiment.yaml --out ./run
+```
+
+`--out -` sends only YAML to stdout. Non-interactive generation requires `--force` to replace an existing file. A generic template marks the required settings for you to fill in. Preset initialization reads the manifest and the small `main.dat` settings file. Grids and catalogs are loaded during synthesis or an explicit `datasets pull`. Imported settings are decoded with GoFANT, and the PFANT directory reference is rebased relative to the saved YAML file.
+
+### Configuration format
+
+`--config` accepts one YAML document with `version: 1`. This example uses the published Arcturus datasets and supplies the scientific settings directly.
+
+```yaml
+version: 1
+preset: arcturus
+preset_version: v1.0.0
+settings:
+  temperature_k: 4275
+  log_g: 1.55
+  atmosphere_metallicity_dex: -0.54
+  abundance_offset_dex: -0.54
+  hydrogen_metallicity_dex: -0.54
+  wavelength_start_angstrom: 6059
+  wavelength_end_angstrom: 6065
+  wavelength_step_angstrom: 0.02
+  interval_width_angstrom: 10
+  microturbulence_km_s: [1.65]
+  gaussian_fwhm_angstrom: 0.12
+```
+
+```sh
+./synsp synth --config arcturus.yaml --out ./native-run
+./synsp synth --preset arcturus --wavelength-start 6060 --wavelength-end 6064 --out ./narrow-run
+```
+
+The YAML file can select a `preset`, an `input_dir`, or explicit `inputs`. Keys under `inputs` use the file-flag names without `--`, such as `grid`, `grid-index`, `ionization`, and `molecule-list`. Local YAML paths are relative to the config file. Local paths passed with flags are relative to the working directory.
+
+`datasets` can pin published files by role with exact `ID@VERSION` values, such as `grid: marcs/grid/barbuy-pfant@v1.0.0`. Use it with a preset or with explicit `inputs` for the remaining files. When replacing composition datasets, select a matching abundance and dissociation pair. Pull any separately pinned datasets before using offline mode.
+
+Set the worker count and dataset access at runtime with `--workers`, `--offline`, or `--remote-only`. The defaults are one worker and hybrid access.
+
+- Omit `settings` to read `main.dat` from the selected preset or inputs. Supply a complete `settings` block to replace `main.dat`. SynSP rejects an explicit `main` file combined with native settings.
+- With `--config`, select `preset` or `input_dir` in YAML. Specific input flags override YAML file selections. A CLI grid replacement also displaces the YAML grid index unless you supply `--grid-index`. Use `--version` to override a YAML `preset_version`.
+- Scientific flags apply after loading the base settings. An explicit zero has effect. `--microturbulence` replaces a depth-dependent profile with one uniform velocity. `--gaussian-fwhm 0` disables Gaussian broadening.
+
+| YAML `settings` key | CLI flag | Meaning |
+| --- | --- | --- |
+| `temperature_k` | `--temperature` | Effective temperature in kelvin |
+| `log_g` | `--log-g` | Base-10 log of surface gravity in cgs |
+| `atmosphere_metallicity_dex` | `--metallicity` | [Fe/H] for atmosphere grid selection, in dex |
+| `abundance_offset_dex` | `--abundance-offset` | Offset applied to the composition tables, in dex |
+| `hydrogen_metallicity_dex` | `--hydrogen-metallicity` | Metallicity for hydrogen profiles, in dex. Native settings default to the model’s metallicity when omitted. |
+| `wavelength_start_angstrom`, `wavelength_end_angstrom`, `wavelength_step_angstrom` | `--wavelength-start`, `--wavelength-end`, `--wavelength-step` | Wavelength bounds and spacing in angstroms |
+| `interval_width_angstrom` | `--interval-width` | Synthesis block width in angstroms, a positive multiple of the step |
+| `microturbulence_km_s` | `--microturbulence` | One uniform velocity or a YAML sequence of velocities in km/s |
+| `microturbulence_log_tau` | | Optional optical depths for the YAML velocities, one per velocity |
+| `gaussian_fwhm_angstrom` | `--gaussian-fwhm` | Optional Gaussian full width at half maximum in angstroms |
+| `output_step_angstrom` | `--output-step` | Optional resampling step in angstroms. Zero keeps the synthesis step. |
+| `disk_position_mu` | `--disk-position-mu` | Optional direction cosine in [0, 1] for specific intensity. Native settings default to disk-integrated flux. |
+| `allow_grid_endpoint` | `--allow-grid-endpoint` | Optional opt-in to endpoint selection for out-of-grid targets |
+
+Native settings require the temperature, gravity, atmosphere metallicity, abundance offset, wavelength bounds and step, interval width, and microturbulence. When overriding a preset or PFANT run with `--metallicity`, the inherited abundance offset and hydrogen metallicity remain in effect. SynSP rejects nonfinite settings, invalid intervals, and native or scientifically overridden spans above 1,000,000 samples including the final guard sample.
+
 ## Outputs
 
 Choose a new output directory under an existing parent. SynSP publishes the bundle after synthesis and writing both files succeed. An existing output path is an error.
 
 - `spectrum.csv` contains wavelength in angstroms, the emergent spectrum, the continuum, and dimensionless normalized flux. The absolute columns use unscaled cgs values per hertz. The CSV contains the broadened spectrum when enabled, or the raw spectrum otherwise.
-- `run.json` records the run settings, sampling and units, flux geometry, selected MARCS models, software versions, warnings, and input provenance. For an example run it includes the dataset strategy, preset version, and exact dataset versions. `inputs.files` identifies the files used. `inputs.preset_overrides`, when present, maps each replaced preset input to its original dataset identity, expected digest, and replacement entry in `inputs.files`. A displaced grid index has no replacement entry when the custom grid is opened without an index.
+- `run.json` records the effective settings, sampling and units, flux geometry, selected MARCS models, software versions, warnings, and input provenance. For an example run it includes the dataset strategy, preset version, and exact dataset versions. `inputs.config` records the configuration file path and digest. `inputs.files` identifies files used during synthesis. `inputs.preset_overrides` records the original dataset identity and expected digest for each replaced preset file. A replacement is identified by `replacement_file` or, when the YAML settings replace the preset’s `main.dat`, `replacement_config`.
 
 In schema version 1, `sha256` records the computed digest of a fully read file. When a manifest supplies a digest, `expected_sha256` gives that reference and `checksum_status` is `verified` after a match. A range-read grid records its URL, observed size, and strong ETag under `grid.moo`. For a manifest-pinned grid read by ranges, `checksum_status` is `not_checked` and `sha256` is omitted. If an index was used, `inputs.files["grid.moo.index"]` records its identity and digest. URL provenance omits user information, query strings, and fragments.
 

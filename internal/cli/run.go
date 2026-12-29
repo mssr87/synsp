@@ -33,14 +33,16 @@ type sourceRecord struct {
 	Mode            string                    `json:"mode"`
 	InputDir        string                    `json:"input_dir,omitempty"`
 	Preset          *datasetID                `json:"preset,omitempty"`
+	Config          *inputRecord              `json:"config,omitempty"`
 	Files           map[string]inputRecord    `json:"files"`
 	PresetOverrides map[string]presetOverride `json:"preset_overrides,omitempty"`
 }
 
 type presetOverride struct {
 	datasetID
-	ExpectedSHA256  string `json:"expected_sha256"`
-	ReplacementFile string `json:"replacement_file,omitempty"`
+	ExpectedSHA256    string `json:"expected_sha256"`
+	ReplacementFile   string `json:"replacement_file,omitempty"`
+	ReplacementConfig bool   `json:"replacement_config,omitempty"`
 }
 
 type runSource struct {
@@ -55,12 +57,23 @@ func synthesize(ctx context.Context, req request, report runReport, client *http
 	if err := outputAvailable(req.out); err != nil {
 		return err
 	}
+	var options gofant.RunOptions
+	if req.native != nil {
+		if err := req.native.validate(true); err != nil {
+			return err
+		}
+		req.native.apply(&options)
+		req.science.apply(&options)
+		if err := validateNativeRange(options); err != nil {
+			return err
+		}
+	}
 	started := time.Now()
 	report.statusf("Loading PFANT inputs")
 	var source runSource
 	var err error
-	if req.preset != "" {
-		source, err = openPresetInputs(ctx, client, req, report)
+	if req.preset != "" || len(req.datasets) != 0 {
+		source, err = openManagedInputs(ctx, client, req, report)
 	} else {
 		source, err = openInputs(ctx, client, req, report)
 	}
@@ -73,12 +86,29 @@ func synthesize(ctx context.Context, req request, report runReport, client *http
 		}
 	}()
 
-	inputs, options, err := gofant.ReadPFANTRun(gofant.PFANTRunFiles{
-		Open: source.open, Grid: source.grid.Grid(), LoadOpacity: source.grid.ReadOpacity,
-	})
+	var inputs gofant.Inputs
+	switch {
+	case req.native != nil:
+		inputs, err = readPFANTCatalogs(source, &options)
+	case req.scienceChanged:
+		options, err = decodePFANTFile(source.open, "main.dat", gofant.ReadPFANTRunOptions)
+		if err != nil {
+			return err
+		}
+		req.science.apply(&options)
+		if err := validateNativeRange(options); err != nil {
+			return err
+		}
+		inputs, err = readPFANTCatalogs(source, &options)
+	default:
+		inputs, options, err = gofant.ReadPFANTRun(gofant.PFANTRunFiles{
+			Open: source.open, Grid: source.grid.Grid(), LoadOpacity: source.grid.ReadOpacity,
+		})
+	}
 	if err != nil {
 		return err
 	}
+	source.record.Config = req.config
 	var local, remote bool
 	for _, file := range source.record.Files {
 		local = local || file.Path != ""
