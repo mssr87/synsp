@@ -10,6 +10,8 @@ From this repository, build with Go 1.27.5 or later.
 go build -o synsp ./cmd/synsp
 ```
 
+See the [distribution guide](docs/distribution.md) for standalone binaries, checksums, and Docker.
+
 ## Quick start
 
 Run Arcturus with its pinned `v1.0.0` preset. SynSP retrieves the inputs and writes `spectrum.csv` and `run.json` to the new output directory.

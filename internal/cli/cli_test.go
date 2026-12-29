@@ -14,12 +14,21 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mssr87/synsp/internal/buildinfo"
 	"github.com/mssr87/synsp/internal/inputio"
 	"github.com/mssr87/synsp/internal/synthesis"
 	"github.com/mssr87/synsp/internal/testfixture"
 )
 
 func TestLocalSynthesis(t *testing.T) {
+	var reported buildinfo.Info
+	if err := json.Unmarshal([]byte(runDatasetCommand(t, http.DefaultClient, "version", "--json")), &reported); err != nil {
+		t.Fatal(err)
+	}
+	if reported.SynSPVersion == "" || reported.GoFANTVersion == "" {
+		t.Fatalf("version output is incomplete: %+v", reported)
+	}
+
 	for _, tc := range []struct {
 		fwhm       float64
 		processing string
@@ -47,6 +56,9 @@ func TestLocalSynthesis(t *testing.T) {
 				args = append(args, "--grid", gridPath)
 			}
 			run := checkRun(t, http.DefaultClient, args, out, tc.processing)
+			if run.Info != reported {
+				t.Fatalf("bundle versions = %+v, version command = %+v", run.Info, reported)
+			}
 			grid := run.Inputs.Files["grid.moo"]
 			if run.Inputs.Mode != "local" || grid.Path != gridPath || grid.Override != (tc.fwhm > 0) || grid.SHA256 != testfixture.Checksum(files["grid.moo"]) || run.Settings.Workers != 2 {
 				t.Fatalf("unexpected provenance: %+v", run)

@@ -1,0 +1,66 @@
+version: 2
+
+project_name: synsp
+
+env:
+  - CGO_ENABLED=0
+  - GOTOOLCHAIN=local
+  - GOWORK=off
+
+before:
+  hooks:
+    - go mod vendor
+    - sh scripts/copy-notices.sh third-party
+    - >-
+      sh -c 'printf "version=%s\nrevision=%s\ntoolchain=%s\n"
+      "{{ if .IsSnapshot }}{{ .Version }}{{ else }}{{ .Tag }}{{ end }}"
+      "{{ .FullCommit }}" "$(go env GOVERSION)" > BUILD-INFO'
+
+builds:
+  - main: ./cmd/synsp
+    binary: synsp
+    goos: [linux, darwin, windows]
+    goarch: [amd64, arm64]
+    flags: [-mod=vendor, -trimpath]
+    ldflags:
+      - >-
+        -s -w
+        -X github.com/mssr87/synsp/internal/buildinfo.releaseVersion={{ if .IsSnapshot }}{{ .Version }}{{ else }}{{ .Tag }}{{ end }}
+        -X github.com/mssr87/synsp/internal/buildinfo.sourceRevision={{ .FullCommit }}
+
+archives:
+  - name_template: "synsp_{{ if .IsSnapshot }}{{ .Version }}{{ else }}{{ .Tag }}{{ end }}_{{ .Os }}_{{ .Arch }}"
+    formats: [tar.gz]
+    format_overrides:
+      - goos: windows
+        formats: [zip]
+    wrap_in_directory: true
+    files:
+      - LICENSE
+      - NOTICE
+      - third-party/**/*
+
+source:
+  enabled: true
+  name_template: "synsp_{{ if .IsSnapshot }}{{ .Version }}{{ else }}{{ .Tag }}{{ end }}_source"
+  prefix_template: "synsp_{{ if .IsSnapshot }}{{ .Version }}{{ else }}{{ .Tag }}{{ end }}_source/"
+  files:
+    - BUILD-INFO
+    - vendor/modules.txt
+    - vendor/**/*
+
+checksum:
+  name_template: SHA256SUMS
+
+dockers_v2:
+  - images: ["ghcr.io/mssr87/synsp"]
+    tags: ['{{ .Version }}']
+    platforms: [linux/amd64, linux/arm64]
+    flags: [--target=release]
+    extra_files: [LICENSE, NOTICE, third-party]
+    build_args:
+      SYNSP_VERSION: '{{ if .IsSnapshot }}{{ .Version }}{{ else }}{{ .Tag }}{{ end }}'
+      SYNSP_REVISION: '{{ .FullCommit }}'
+
+snapshot:
+  version_template: devel

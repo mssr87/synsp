@@ -33,3 +33,9 @@ go.work.sum
 # Editor/IDE
 # .idea/
 # .vscode/
+
+# Release archives
+/dist/
+/vendor/
+/third-party/
+/BUILD-INFO

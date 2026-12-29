@@ -11,11 +11,11 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"runtime/debug"
 	"strconv"
 
 	"github.com/mssr87/gofant"
 
+	"github.com/mssr87/synsp/internal/buildinfo"
 	"github.com/mssr87/synsp/internal/inputio"
 )
 
@@ -50,17 +50,14 @@ type OutputRecord struct {
 }
 
 type RunRecord struct {
-	SchemaVersion int            `json:"schema_version"`
-	SynSPVersion  string         `json:"synsp_version"`
-	SynSPRevision string         `json:"synsp_revision,omitempty"`
-	SynSPModified bool           `json:"synsp_modified"`
-	GoFANTVersion string         `json:"gofant_version"`
-	Inputs        SourceRecord   `json:"inputs"`
-	Settings      SettingsRecord `json:"settings"`
-	ModelIndices  [8]int         `json:"model_indices_zero_based"`
-	OutsideGrid   bool           `json:"outside_grid"`
-	Spectrum      OutputRecord   `json:"spectrum"`
-	Warnings      []string       `json:"warnings"`
+	SchemaVersion int `json:"schema_version"`
+	buildinfo.Info
+	Inputs       SourceRecord   `json:"inputs"`
+	Settings     SettingsRecord `json:"settings"`
+	ModelIndices [8]int         `json:"model_indices_zero_based"`
+	OutsideGrid  bool           `json:"outside_grid"`
+	Spectrum     OutputRecord   `json:"spectrum"`
+	Warnings     []string       `json:"warnings"`
 }
 
 func writeBundle(ctx context.Context, out string, source SourceRecord, options gofant.RunOptions, result gofant.Result, warnings []string) error {
@@ -95,7 +92,7 @@ func writeBundle(ctx context.Context, out string, source SourceRecord, options g
 	output.Samples = n
 	output.FirstAngstrom, output.LastAngstrom = wavelengths[0], wavelengths[n-1]
 	record := RunRecord{
-		SchemaVersion: 1, Inputs: source, Spectrum: output, Warnings: warnings,
+		SchemaVersion: 1, Info: buildinfo.Read(), Inputs: source, Spectrum: output, Warnings: warnings,
 		ModelIndices: result.Selection.Indices, OutsideGrid: result.Selection.Outside,
 		Settings: SettingsRecord{
 			EffectiveTemperatureK: options.Target.TemperatureK,
@@ -112,26 +109,6 @@ func writeBundle(ctx context.Context, out string, source SourceRecord, options g
 			Workers:               options.Workers,
 			AllowGridEndpoint:     options.Atmosphere.AllowOutside,
 		},
-	}
-	if info, ok := debug.ReadBuildInfo(); ok {
-		record.SynSPVersion = info.Main.Version
-		for _, setting := range info.Settings {
-			switch setting.Key {
-			case "vcs.revision":
-				record.SynSPRevision = setting.Value
-			case "vcs.modified":
-				record.SynSPModified = setting.Value == "true"
-			}
-		}
-		for _, dep := range info.Deps {
-			if dep.Path == "github.com/mssr87/gofant" {
-				record.GoFANTVersion = dep.Version
-				if dep.Replace != nil {
-					record.GoFANTVersion += " (replaced by " + dep.Replace.Path + " " + dep.Replace.Version + ")"
-				}
-				break
-			}
-		}
 	}
 
 	if err := ctx.Err(); err != nil {

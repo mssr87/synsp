@@ -1,0 +1,13 @@
+**
+!go.mod
+!go.sum
+!LICENSE
+!NOTICE
+!cmd/
+!cmd/**/*.go
+!internal/
+!internal/**/*.go
+!scripts/
+!scripts/copy-notices.sh
+**/*_test.go
+internal/testfixture/

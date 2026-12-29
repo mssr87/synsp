@@ -1,0 +1,13 @@
+SynSP is distributed under the GNU General Public License, version 3 or
+(at your option) any later version. See LICENSE.
+
+SynSP uses the GoFANT SDK (https://github.com/mssr87/gofant), which is
+distributed under the GNU GPL. Release packages include notices for GoFANT,
+the Go standard library, and the vendored dependencies in third-party/.
+
+SynSP fetches scientific data separately. For data provenance and
+attribution, see https://github.com/mssr87/gofant/blob/v0.1.0/docs/datasets.md.
+
+Source and build instructions are available from
+https://github.com/mssr87/synsp. Release assets include a source archive
+with the vendored Go dependencies used for the build.

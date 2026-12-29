@@ -43,6 +43,6 @@ func command(client *http.Client) *cobra.Command {
 	}
 	var cacheDir string
 	root.PersistentFlags().StringVar(&cacheDir, "cache-dir", "", "Dataset cache directory (defaults to the user cache directory)")
-	root.AddCommand(synthCommand(client, &cacheDir), datasetsCommand(client, &cacheDir), initCommand(client, &cacheDir))
+	root.AddCommand(synthCommand(client, &cacheDir), datasetsCommand(client, &cacheDir), initCommand(client, &cacheDir), versionCommand())
 	return root
 }
